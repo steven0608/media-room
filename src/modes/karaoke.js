@@ -56,6 +56,16 @@ export class KaraokeMode {
     this.frame = 0;
     // ?autosing=1 pretends a perfect singer — for trying the board on a PC without a microphone.
     this.autosing = new URLSearchParams(location.search).has('autosing');
+    // Guide vocal (原唱): the separated singer of a prepared song, played in step with the
+    // instrumental through its own gain. Only fetched once you turn it on.
+    this.guide = new Audio();
+    this.guide.preload = 'auto';
+    this.guideOn = store.get('guideVocal', false);
+    this.guideReady = false; this.guideLoading = false; this.noGuide = false;
+    this.guide.addEventListener('error', () => { if (this.guideReady) { this.guideReady = false; this.noGuide = true; log('karaoke-guide-failed', { msg: 'media error' }); this.onChange(); } });
+    for (const ev of ['play', 'pause', 'seeked']) this.audio.addEventListener(ev, () => this._syncGuide(true));
+    // Lyric timing nudge (歌词提前/延后), per song: moves the lyrics only, never the melody lane.
+    this.shift = 0;
     this.audio.addEventListener('ended', () => this._finish());
     this.audio.addEventListener('play', () => this.onChange());
     this.audio.addEventListener('pause', () => this.onChange());
@@ -101,6 +111,9 @@ export class KaraokeMode {
     this.noteIdx = 0;
     this.trail = [];
     this.offset = (this.song.offset || 0) + store.get('karaokeOffset', 0);
+    this.shift = store.get(`lyricShift:${item.id}`, 0);
+    this.guide.pause();
+    this.guideReady = false; this.noGuide = false;
     // The microphone joins whenever it's allowed: never wait for it (inside VR the Quest may not be
     // able to show the permission question, and the song must start anyway).
     if (!this.autosing && !this.mic.ready) {
@@ -134,6 +147,7 @@ export class KaraokeMode {
     }
     this.audio.currentTime = 0;
     this.audio.pause();
+    if (this.guideOn && !this.quick) this._loadGuide();
     // "3, 2, 1, Sing!" with sound, so everyone (kids too) knows when it starts.
     this.state = 'countdown';
     this.countT = 3.999;
@@ -153,8 +167,52 @@ export class KaraokeMode {
 
   pause() { if (this.state === 'singing') this.audio.pause(); }
 
+  /** Fetch the guide vocal for the current song (prepared songs only). */
+  async _loadGuide() {
+    if (!this.song || this.quick || this.guideLoading || this.guideReady || this.noGuide) return;
+    const id = this.song.id;
+    this.guideLoading = true;
+    this.onChange();
+    try {
+      const url = `/karaoke/${id}/vocals.m4a`;
+      const src = link.active ? await within(link.objectUrl(url), 120000) : demo.url(url);
+      if (this.song?.id !== id) return;
+      if (!src) throw new Error('no audio');
+      if (!this.guideGain) {
+        const ctx = this.engine.ctx;
+        const node = ctx.createMediaElementSource(this.guide);
+        this.engine.sources.set(this.guide, node);
+        this.guideGain = ctx.createGain();
+        this.guideGain.gain.value = 0;
+        node.connect(this.guideGain);
+        this.guideGain.connect(this.engine.analyser);
+      }
+      this.guide.src = src;
+      this.guideReady = true;
+      this._syncGuide(true);
+      log('karaoke-guide', { on: true });
+    } catch (e) {
+      if (this.song?.id === id) { this.noGuide = true; log('karaoke-guide-failed', { msg: e?.message }); }
+    } finally {
+      this.guideLoading = false;
+      this.onChange();
+    }
+  }
+
+  /** Keep the guide vocal on the instrumental's clock (hard: re-seek now). */
+  _syncGuide(hard) {
+    if (!this.guideReady) return;
+    const g = this.guide;
+    const want = this.guideOn && this.state === 'singing' && !this.audio.paused;
+    if (this.guideGain) this.guideGain.gain.setTargetAtTime(want ? 0.85 : 0, this.engine.ctx.currentTime, 0.06);
+    if (!want) { if (!g.paused) g.pause(); return; }
+    if (hard || Math.abs(g.currentTime - this.audio.currentTime) > 0.12) g.currentTime = this.audio.currentTime;
+    if (g.paused) g.play().catch(() => {});
+  }
+
   _finish() {
     this.state = 'score';
+    this.guide.pause();
     this.scoreT = 0;
     const ratio = this.total ? this.hits / this.total : 0;
     this.sang = this.hits > 20;
@@ -173,8 +231,9 @@ export class KaraokeMode {
   /** Quick sing-along: no melody, so a line counts while you are singing during it. */
   _singAlong(t, dt, clock) {
     const lines = this.song.lines;
-    while (this.lineIdx < lines.length && lines[this.lineIdx].end < t) this.lineIdx++;
-    const line = lines[this.lineIdx] && lines[this.lineIdx].t <= t ? lines[this.lineIdx] : null;
+    const lt = t + this.shift;
+    while (this.lineIdx < lines.length && lines[this.lineIdx].end < lt) this.lineIdx++;
+    const line = lines[this.lineIdx] && lines[this.lineIdx].t <= lt ? lines[this.lineIdx] : null;
     let voice = null;
     if (this.autosing) {
       voice = line ? { midi: 62 + Math.sin(clock * 5) * 3 } : null;
@@ -237,7 +296,8 @@ export class KaraokeMode {
     if (this.state === 'singing') {
       const t = this.now();
       // audible count-in before a line that comes after a long gap: tick on 3, 2, 1
-      const ci = !this.audio.paused && this._countIn(t);
+      const ci = !this.audio.paused && this._countIn(t + this.shift);
+      if (this.guideReady && this.frame % 30 === 0) this._syncGuide(false);
       if (ci) {
         const n = Math.ceil(ci.left);
         const key = `${ci.i}:${n}`;
@@ -304,10 +364,10 @@ export class KaraokeMode {
       this._drawTuneRow(); // choose auto-tune while counting in
       this._drawLane(t);
       this._drawCountdown(clock);
-      this._drawLyrics(t, false, false);
+      this._drawLyrics(t + this.shift, false, false);
     } else if (this.state === 'singing') {
       this._drawLane(t);
-      this._drawLyrics(t, true);
+      this._drawLyrics(t + this.shift, true);
       this._drawHud(t);
       if (this.goT != null && clock - this.goT < 0.9) this._drawGo(clock - this.goT);
     } else { this.regions = []; this.tuneRegions = []; this.micRegion = null; this._drawScore(clock); }
@@ -570,11 +630,27 @@ export class KaraokeMode {
     ];
     this._drawTuneRow();
     if (this.quick && this.cut) items.push({ key: 'cut', text: tr(this.cut.mono ? 'karaoke.singerMono' : this.cut.on ? 'karaoke.singerLow' : 'karaoke.singerOn'), w: 0, on: this.cut.on });
+    if (!this.quick && !this.noGuide) items.push({ key: 'guide', text: tr(!this.guideOn ? 'karaoke.guideOff' : this.guideLoading ? 'karaoke.guideLoading' : 'karaoke.guideOn'), w: 0, on: this.guideOn });
+    // lyric timing sits on the left of the auto-tune row, right above the lyrics it moves
+    const sh = Math.round(this.shift * 10) / 10;
+    const lyr = [
+      { key: 'lyr-', text: '−', w: 44 },
+      { key: 'lyrLabel', text: sh > 0 ? tr('karaoke.lyricsSooner', { s: sh.toFixed(1) }) : sh < 0 ? tr('karaoke.lyricsLater', { s: (-sh).toFixed(1) }) : tr('karaoke.lyricsInTime'), w: 0, label: true },
+      { key: 'lyr+', text: '+', w: 44 },
+    ];
+    this.regions = [];
+    this._drawPills(items, y, h);
+    this._drawPills(lyr, 334, 38);
+  }
+
+  /** A row of pill buttons from x = 44; adds their regions. */
+  _drawPills(items, y, h) {
+    const ctx = this.ctx;
     ctx.font = font(22, 650);
     ctx.textBaseline = 'middle';
     let x = 44;
-    this.regions = [];
     for (const it of items) {
+      ctx.font = font(it.text.length === 1 ? 30 : 22, 650);
       const w = it.w || Math.ceil(ctx.measureText(it.text).width) + 32;
       if (!it.label) {
         const hov = this.hover?.key === it.key;
@@ -659,6 +735,16 @@ export class KaraokeMode {
     if (r.key === 'voice-' || r.key === 'voice+') store.set('voiceVolume', this.voice.setVolume(this.voice.volume + (r.key === 'voice+' ? 0.1 : -0.1)));
     else if (r.key === 'echo') { this.voice.setEcho(!this.voice.echo); store.set('voiceEcho', this.voice.echo); }
     else if (r.key === 'cut' && this.cut && !this.cut.mono) { this.cut.set(!this.cut.on); store.set('vocalCut', this.cut.on); }
+    else if (r.key === 'guide') {
+      this.guideOn = !this.guideOn;
+      store.set('guideVocal', this.guideOn);
+      if (this.guideOn && !this.guideReady) this._loadGuide(); else this._syncGuide(true);
+    } else if (r.key === 'lyr-' || r.key === 'lyr+') {
+      // + shows the lyrics sooner, − later; 0.1 s a press, up to 3 s either way
+      this.shift = Math.max(-3, Math.min(3, Math.round((this.shift + (r.key === 'lyr+' ? 0.1 : -0.1)) * 10) / 10));
+      if (this.song?.id) store.set(`lyricShift:${this.song.id}`, this.shift);
+      this.lineIdx = 0;
+    }
     else if (r.key.startsWith('tune:')) store.set('voiceTune', this.voice.setTune(r.key.slice(5)));
     else if (r.key === 'mic') this.onMicHelp();
     else if (r.key === 'library') this.onLibrary();

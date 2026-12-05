@@ -6,6 +6,7 @@
 // that day too (status.license.trialStart), so reinstalling the app doesn't start a new week.
 // The PC's own preview (on the hub itself) is never limited.
 import { store } from './api.js';
+import { log } from './log.js';
 
 export const SKU = 'still_water_full';
 const BILLING = 'https://quest.meta.com/billing';
@@ -30,7 +31,8 @@ class License {
       if (d?.price) this.price = new Intl.NumberFormat(undefined, { style: 'currency', currency: d.price.currency }).format(Number(d.price.value));
       const owned = await this.service.listPurchases().catch(() => []);
       if (owned.some((p) => p.itemId === SKU)) this._setOwned();
-    } catch { this.canBuy = false; }
+      log('billing', { canBuy: this.canBuy, owned: this.owned, price: this.price, found: !!d });
+    } catch (e) { this.canBuy = false; log('billing-failed', e?.message || String(e)); }
   }
 
   _setOwned() { this.owned = true; store.set('owned', true); }
@@ -52,7 +54,9 @@ class License {
     const details = { total: { label: 'Total', amount: { currency: 'USD', value: '0' } } }; // the store sets the real price
     const methods = [{ supportedMethods: BILLING, data: { sku: SKU } }];
     let response;
-    try { response = await new PaymentRequest(methods, details).show(); } catch (e) { if (e.name === 'AbortError') return false; throw e; }
+    log('buy-start');
+    try { response = await new PaymentRequest(methods, details).show(); } catch (e) { log('buy-end', { name: e.name, msg: e.message }); if (e.name === 'AbortError') return false; throw e; }
+    log('buy-done');
     await response.complete('success'); // without this the browser can hold input until it times out
     this._setOwned();
     return true;

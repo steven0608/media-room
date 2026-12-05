@@ -13,7 +13,25 @@ const W = 1792, H = 944;
 const PAD = 48, HEADER = 196, GAP = 26, COLS = 6;
 const TILE = Math.floor((W - PAD * 2 - GAP * (COLS - 1)) / COLS);
 const ROW_H = 96;
-const TABS = ['music', 'video', 'karaoke', 'nas']; // nas: browse any NAS folder live, not just scanned ones
+const TABS = ['search', 'music', 'video', 'karaoke', 'nas']; // nas: browse any NAS folder live, not just scanned ones
+// Find (KTV style): tap the first letters of a title or singer. A fixed keypad on the left, results on the right.
+const KP_W = 600, KEY_COLS = 7, KEY_GAP = 12, KEY_H = 100;
+const KEYS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'del', 'clear'];
+const RES_X = PAD + KP_W + GAP;
+
+/** Centered text wrapped onto lines no wider than maxW (words, or characters for Chinese). */
+function wrapText(ctx, text, cx, cy, maxW, lineH) {
+  const parts = /\s/.test(text) ? text.split(/(\s+)/) : [...text];
+  const lines = [];
+  let line = '';
+  for (const p of parts) {
+    const next = line + p;
+    if (line && ctx.measureText(next).width > maxW) { lines.push(line.trim()); line = p.trimStart(); } else line = next;
+  }
+  if (line.trim()) lines.push(line.trim());
+  const y0 = cy - ((lines.length - 1) * lineH) / 2;
+  lines.forEach((l, i) => ctx.fillText(l, cx, y0 + i * lineH));
+}
 
 export class LibraryPanel {
   constructor({ pointer, sfx, onPlayMusic, onPlayVideo, onKaraoke }) {
@@ -34,6 +52,7 @@ export class LibraryPanel {
     this.regions = [];
     this.playingId = null;
     this.pollT = 0;
+    this.find = { letters: '', kind: 'music', seq: 0, timer: 0, pulse: {} };
     onLang(() => { this.dirty = true; });
 
     const radius = 1.55, arc = THREE.MathUtils.degToRad(68);
@@ -125,6 +144,7 @@ export class LibraryPanel {
     this.error = '';
     this.dirty = true;
     const tab = this.tab;
+    if (tab === 'search') { this.loading = false; return this.runFind(); }
     try {
       let data;
       if (tab === 'karaoke') {
@@ -150,6 +170,53 @@ export class LibraryPanel {
     }
     this.loading = false;
     this.dirty = true;
+  }
+
+  // ---------- Find: first letters ----------
+  pressKey(k) {
+    const f = this.find;
+    if (k === 'del') f.letters = f.letters.slice(0, -1);
+    else if (k === 'clear') f.letters = '';
+    else if (f.letters.length < 12) f.letters += k;
+    f.pulse[k] = 1;
+    this.sfx.select();
+    this.dirty = true;
+    // Results follow as you tap; a short pause so quick taps make one request.
+    clearTimeout(f.timer);
+    f.timer = setTimeout(() => this.runFind(), 140);
+  }
+
+  setFindKind(kind) {
+    if (this.find.kind === kind) return;
+    this.find.kind = kind;
+    this.sfx.select();
+    // never leave the other kind's results up (and tappable) while the new search loads
+    if (this.data) this.data = { crumbs: [], folders: [], items: [] };
+    this.runFind();
+  }
+
+  async runFind() {
+    const f = this.find;
+    const seq = ++f.seq;
+    if (!f.letters) { this.data = { crumbs: [], folders: [], items: [] }; this.scroll = 0; this.dirty = true; return; }
+    this.loading = true;
+    this.error = '';
+    this.dirty = true;
+    try {
+      const r = await api(`/api/search/${f.kind}?py=${encodeURIComponent(f.letters)}`);
+      if (seq !== f.seq || this.tab !== 'search') return;
+      this.data = { crumbs: [], folders: [], items: r.items || [] };
+      this.scroll = 0;
+      this.vel = 0;
+      this.openT = Math.min(this.openT, 0.4);
+      log('find', { kind: f.kind, letters: f.letters.length, n: this.data.items.length });
+    } catch (e) {
+      if (seq !== f.seq) return;
+      log('library-failed', { tab: 'search', msg: e.message, status: e.status });
+      this.error = e.status === 401 ? { key: 'lib.notPaired' } : { key: 'lib.loadFailed', vars: { msg: e.message } };
+      this.data = null;
+    }
+    if (seq === f.seq) { this.loading = false; this.dirty = true; }
   }
 
   addLabel() {
@@ -217,7 +284,26 @@ export class LibraryPanel {
       tiles.push({ key: `f:${f.id}`, kind: 'folder', data: f, i, x: PAD + c * (TILE + GAP), y: y + r * (TILE + 86 + GAP), w: TILE, h: TILE + 70, action: () => { this.sfx.select(); this.go(f.id); } });
     });
     if (folders.length) y += Math.ceil(folders.length / COLS) * (TILE + 86 + GAP) + 10;
-    if (this.tab === 'nas') {
+    if (this.tab === 'search') {
+      // the keypad (fixed, like the header) …
+      const kw = (KP_W - KEY_GAP * (KEY_COLS - 1)) / KEY_COLS;
+      const ky0 = HEADER + 100;
+      KEYS.forEach((k, i) => {
+        const c = i % KEY_COLS, r = Math.floor(i / KEY_COLS);
+        regions.push({ key: `key:${k}`, kind: 'key', id: k, x: PAD + c * (kw + KEY_GAP), y: ky0 + r * (KEY_H + KEY_GAP), w: kw, h: KEY_H, header: true, action: () => this.pressKey(k) });
+      });
+      const cy = ky0 + 4 * (KEY_H + KEY_GAP) + 8;
+      const half = (KP_W - KEY_GAP) / 2;
+      regions.push({ key: 'kind:music', kind: 'kind', id: 'music', x: PAD, y: cy, w: half, h: 64, header: true, action: () => this.setFindKind('music') });
+      regions.push({ key: 'kind:video', kind: 'kind', id: 'video', x: PAD + half + KEY_GAP, y: cy, w: half, h: 64, header: true, action: () => this.setFindKind('video') });
+      // … and the results, one column of rows on the right
+      const songs = items.filter((it) => it.kind !== 'video');
+      items.forEach((it, i) => {
+        tiles.push({ key: `i:${it.id}`, kind: 'row', data: it, i, x: RES_X, y: y + i * (ROW_H + 10), w: W - PAD - RES_X - 12, h: ROW_H,
+          action: () => (it.kind === 'video' ? this.cb.onPlayVideo(it) : this.cb.onPlayMusic(songs, songs.indexOf(it), null)) });
+      });
+      y += items.length * (ROW_H + 10);
+    } else if (this.tab === 'nas') {
       const vids = items.filter((it) => it.kind === 'video');
       const songs = items.filter((it) => it.kind === 'music');
       const vh = Math.round(TILE * 9 / 16);
@@ -324,12 +410,19 @@ export class LibraryPanel {
       ctx.fillStyle = this.hover?.key === 'retry' ? '#ffffff' : '#ffb35c'; ctx.fill();
       ctx.fillStyle = '#140a10'; ctx.fillText(label, W / 2, y + h / 2 + 2);
       this.retryRegion = { key: 'retry', x, y, w, h, action: () => { this.sfx.select(); this.load(); } };
+    } else if (this.tab === 'search' && this.data && !this.tiles.length && !this.loading) {
+      // nothing typed yet: how it works; typed: nothing found
+      const cx = RES_X + (W - PAD - RES_X) / 2;
+      ctx.fillStyle = '#9aa3c7'; ctx.font = font(34);
+      const msg = this.find.letters ? t('lib.searchNone', { q: this.find.letters.split('').join(' ') }) : t('lib.searchHint');
+      wrapText(ctx, msg, cx, H / 2 + 10, W - PAD - RES_X - 60, 50);
     } else if (this.data && !this.tiles.length) {
       ctx.fillStyle = '#9aa3c7'; ctx.font = font(38);
       ctx.fillText(ellipsize(ctx, t(this.tab === 'karaoke' ? 'lib.emptyKaraoke' : this.tab === 'nas' ? 'lib.nasEmpty' : 'lib.empty'), W - 160), W / 2, H / 2 + 40);
     }
 
     // header
+    if (this.tab === 'search') this._drawFindBox();
     for (const r of this.regions) this._drawHeaderItem(r);
     const crumbs = this.data?.crumbs || [];
     if (crumbs.length && this.tab !== 'karaoke') {
@@ -355,7 +448,67 @@ export class LibraryPanel {
     this.tex.needsUpdate = true;
   }
 
+  _drawFindBox() {
+    // the letters you've tapped, spaced out like a KTV remote, and how many matched
+    const ctx = this.ctx;
+    const f = this.find;
+    const x = PAD, y = HEADER, w = KP_W, h = 84;
+    roundRect(ctx, x, y, w, h, 22);
+    ctx.fillStyle = 'rgba(0,0,0,0.32)'; ctx.fill();
+    ctx.strokeStyle = f.letters ? 'rgba(255,179,92,0.7)' : 'rgba(207,216,255,0.18)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.font = font(44, 750);
+    ctx.fillStyle = '#ffb35c';
+    const shown = f.letters.split('').join(' ');
+    ctx.fillText(shown, x + 28, y + h / 2 + 2);
+    // a blinking caret after the letters
+    const cx = x + 30 + (shown ? ctx.measureText(shown).width + 8 : 0);
+    if (this.find.blink) ctx.fillRect(cx, y + 22, 4, h - 44);
+    if (f.letters && this.data && !this.loading) {
+      ctx.textAlign = 'right';
+      ctx.font = font(26, 600);
+      ctx.fillStyle = '#9aa3c7';
+      const n = this.data.items.length;
+      ctx.fillText(t('lib.searchCount', { n: n >= 120 ? '120+' : n }), x + w - 24, y + h / 2 + 2);
+    }
+  }
+
+  _drawKey(r) {
+    const ctx = this.ctx;
+    const hov = this.hover?.key === r.key;
+    const pulse = this.find.pulse[r.id] || 0;
+    const kindOn = r.kind === 'kind' && r.id === this.find.kind;
+    const dy = (hov ? -3 : 0) + pulse * 4;
+    ctx.save();
+    roundRect(ctx, r.x, r.y + dy, r.w, r.h, r.kind === 'kind' ? r.h / 2 : 18);
+    if (kindOn || pulse > 0.05) {
+      const g = ctx.createLinearGradient(r.x, 0, r.x + r.w, 0);
+      g.addColorStop(0, '#ffb35c'); g.addColorStop(1, '#ff6f61');
+      ctx.globalAlpha = kindOn ? 1 : 0.35 + pulse * 0.65;
+      ctx.fillStyle = g; ctx.fill();
+      ctx.globalAlpha = 1;
+    } else { ctx.fillStyle = hov ? 'rgba(255,255,255,0.18)' : 'rgba(255,255,255,0.075)'; ctx.fill(); }
+    if (hov) { ctx.strokeStyle = '#ffb35c'; ctx.lineWidth = 3; ctx.stroke(); }
+    ctx.fillStyle = kindOn ? '#1a0f08' : r.id === 'clear' || r.id === 'del' ? '#c9cfee' : '#e8ecff';
+    ctx.strokeStyle = ctx.fillStyle;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const cx = r.x + r.w / 2, cy = r.y + r.h / 2 + dy;
+    if (r.kind === 'kind') { ctx.font = font(30, 700); ctx.fillText(t(r.id === 'music' ? 'lib.searchSongs' : 'lib.searchVideos'), cx, cy + 1); }
+    else if (r.id === 'clear') { ctx.font = font(22, 700); ctx.fillText(ellipsize(ctx, t('lib.searchClear'), r.w - 10), cx, cy + 1); }
+    else if (r.id === 'del') {
+      // backspace: a left-pointing tag with an ×
+      const w2 = 26, h2 = 18;
+      ctx.lineWidth = 4; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(cx - w2, cy); ctx.lineTo(cx - w2 + 14, cy - h2); ctx.lineTo(cx + w2, cy - h2); ctx.lineTo(cx + w2, cy + h2); ctx.lineTo(cx - w2 + 14, cy + h2); ctx.closePath(); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx - 1, cy - 7); ctx.lineTo(cx + 13, cy + 7); ctx.moveTo(cx + 13, cy - 7); ctx.lineTo(cx - 1, cy + 7); ctx.stroke();
+    } else { ctx.font = font(40, 750); ctx.fillText(r.id, cx, cy + 2); }
+    ctx.restore();
+  }
+
   _drawHeaderItem(r) {
+    if (r.kind === 'key' || r.kind === 'kind') return this._drawKey(r);
     const ctx = this.ctx;
     const hov = this.hover?.key === r.key;
     const active = r.kind === 'tab' && r.id === this.tab;
@@ -375,6 +528,12 @@ export class LibraryPanel {
     if (r.kind === 'tab') { ctx.font = font(32, 650); ctx.fillText(t(`lib.${r.id}`), r.x + r.w / 2, cy); }
     if (r.kind === 'back') { ctx.font = font(28, 600); ctx.fillText(t('lib.back'), r.x + r.w / 2, cy); }
     if (r.kind === 'add' || r.kind === 'info') { ctx.font = font(28, 600); ctx.fillStyle = r.kind === 'add' ? '#ffb35c' : '#9aa3c7'; ctx.fillText(this.addLabel(), r.x + r.w / 2, cy); }
+    if (r.kind === 'tab' && r.id === 'search') {
+      // a small magnifier before "Find"
+      ctx.font = font(32, 650);
+      const lx = r.x + r.w / 2 - ctx.measureText(t('lib.search')).width / 2 - 26;
+      ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(lx, cy - 3, 9, 0, 7); ctx.moveTo(lx + 6.5, cy + 3.5); ctx.lineTo(lx + 14, cy + 11); ctx.stroke();
+    }
     if (r.kind === 'close') {
       ctx.lineWidth = 5; ctx.lineCap = 'round';
       const c = r.x + r.w / 2, s = 13;
@@ -494,6 +653,16 @@ export class LibraryPanel {
     if (this.scroll < 0) { this.scroll += (0 - this.scroll) * Math.min(1, dt * 10); this.dirty = true; }
     if (this.scroll > max) { this.scroll += (max - this.scroll) * Math.min(1, dt * 10); this.dirty = true; }
     if (this.loading) this.dirty = true;
+    // Find: the caret blinks (redraw only when it flips), keys glow for a moment after a tap
+    if (this.tab === 'search') {
+      const blink = Math.floor(performance.now() / 530) % 2 === 0;
+      if (blink !== this.find.blink) { this.find.blink = blink; this.dirty = true; }
+    }
+    for (const k in this.find.pulse) {
+      this.find.pulse[k] = Math.max(0, this.find.pulse[k] - dt * 3.5);
+      if (this.find.pulse[k] <= 0) delete this.find.pulse[k];
+      this.dirty = true;
+    }
     // songs being prepared: refresh the Karaoke tab every couple of seconds
     if (this.tab === 'karaoke' && !this.loading && this.data?.items.some((i) => i.kind === 'job' && i.state !== 'failed')) {
       this.pollT += dt;
