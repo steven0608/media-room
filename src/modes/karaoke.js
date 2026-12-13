@@ -86,6 +86,19 @@ export class KaraokeMode {
 
   get playing() { return this.state === 'singing' && !this.audio.paused; }
 
+  /** Flight recorder: is the microphone on in this song, and does it hear anything? (a loudness number only) */
+  micReport() {
+    clearInterval(this.micTimer);
+    if (this.autosing) return;
+    let ticks = 0, peak = 0;
+    this.micTimer = setInterval(() => {
+      if (this.mic.ready) peak = Math.max(peak, this.mic.level || 0);
+      ticks++;
+      if (ticks === 32 || ticks === 120) log('mic-state', { on: !!this.mic.ready, error: this.mic.error || null, peak: Number(peak.toFixed(2)), playing: this.playing, afterSec: ticks / 4 });
+      if (ticks >= 120) clearInterval(this.micTimer);
+    }, 250);
+  }
+
   async start(item) {
     this.onStart();
     this.state = 'loading';
@@ -119,6 +132,7 @@ export class KaraokeMode {
     if (!this.autosing && !this.mic.ready) {
       this.mic.open().then((ok) => { if (ok) { this.voice.connect(this.mic.source); this.onChange(); } });
     } else if (this.mic.ready) this.voice.connect(this.mic.source);
+    this.micReport();
     this.engine.attach(this.audio);
     // the voice reducer sits between this song and the room's sound (passes straight through when off)
     if (!this.cut) {
