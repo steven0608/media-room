@@ -425,21 +425,23 @@ function comeBack() {
   if (performance.now() - lastBack < 15000) return; // it keeps ending: leave the Enter VR button
   lastBack = performance.now();
   log('vr-back');
-  enterVR();
+  // VR first here: we're not fully in front yet, and a microphone request would stall.
+  enterVR({ micFirst: false });
 }
 let entering = false;
-async function enterVR() {
+async function enterVR({ micFirst = true } = {}) {
   if (xrSession || entering) return;
   entering = true;
-  try { await startVR(); } finally { entering = false; }
+  try { await startVR(micFirst); } finally { entering = false; }
+  if (!micFirst) setTimeout(() => { if (xrSession?.visibilityState === 'visible') wakeMic('back'); }, 2500);
 }
-async function startVR() {
+async function startVR(micFirst) {
   engine.unlock();
   // The microphone: switched back on quietly if it was allowed before. Never asked or waited for
   // here (the installed app opens straight into VR); karaoke asks when you first sing.
   // Let it finish first (a moment at most): the Quest opens a permission window even when the answer
   // is already yes, and starting VR closes that window unanswered. Then the mic hangs for good.
-  await Promise.race([wakeMic('enter'), new Promise((r) => setTimeout(r, 2000))]);
+  if (micFirst) await Promise.race([wakeMic('enter'), new Promise((r) => setTimeout(r, 2000))]);
   try {
     log('enterVR');
     const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers'] });
