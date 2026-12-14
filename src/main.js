@@ -413,11 +413,33 @@ async function wakeMic(why) {
 // The Quest stops our recording while another app is in front; coming back switches it on again (below).
 let micLost = 0; // a few tries while you stay in the room, then leave it until you come back
 karaoke.mic.onLost = () => { log('mic-lost'); if (xrSession?.visibilityState === 'visible' && ++micLost <= 3) setTimeout(() => wakeMic('lost'), 1000 * micLost); };
+/**
+ * The installed app lives in VR. If the Quest ends our session but leaves the page open (it can when
+ * you come back from another app), you'd be standing in an empty room: step back in. Closing the app
+ * closes the page too, so this never fights you.
+ */
+let lastBack = -Infinity;
+function comeBack() {
+  if (!APP_MODE || xrSession || entering || $('welcome').classList.contains('hidden')) return;
+  if (document.hidden) { document.addEventListener('visibilitychange', comeBack, { once: true }); return; }
+  if (performance.now() - lastBack < 15000) return; // it keeps ending: leave the Enter VR button
+  lastBack = performance.now();
+  log('vr-back');
+  enterVR();
+}
+let entering = false;
 async function enterVR() {
+  if (xrSession || entering) return;
+  entering = true;
+  try { await startVR(); } finally { entering = false; }
+}
+async function startVR() {
   engine.unlock();
   // The microphone: switched back on quietly if it was allowed before. Never asked or waited for
   // here (the installed app opens straight into VR); karaoke asks when you first sing.
-  wakeMic('enter');
+  // Let it finish first (a moment at most): the Quest opens a permission window even when the answer
+  // is already yes, and starting VR closes that window unanswered. Then the mic hangs for good.
+  await Promise.race([wakeMic('enter'), new Promise((r) => setTimeout(r, 2000))]);
   try {
     log('enterVR');
     const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers'] });
@@ -437,13 +459,14 @@ async function enterVR() {
       xrSession = null; placeConsole(false); ui.position.set(0, CONFIG.seatedEyeHeight, 0); ui.rotation.set(0, 0, 0); rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0);
       if (emailAfterExit) { emailAfterExit = false; showEmailCard(); }
       else if (micAfterExit) { micAfterExit = false; showMicCard(); }
-      else showWelcome();
+      else { showWelcome(); setTimeout(comeBack, 1500); }
     });
     renderer.xr.getReferenceSpace()?.addEventListener?.('reset', () => { placeFrames = 5; });
     // Quest system menu (or the headset taken off): pause what's playing, as Meta's store requires.
-    session.addEventListener('visibilitychange', () => { log('vr-visibility', session.visibilityState); if (session.visibilityState !== 'visible') pauseAll(); else { micLost = 0; wakeMic('visible'); } });
+    session.addEventListener('visibilitychange', () => { log('vr-visibility', session.visibilityState); if (session.visibilityState !== 'visible') pauseAll(); else { micLost = 0; setTimeout(() => { if (xrSession?.visibilityState === 'visible') wakeMic('visible'); }, 800); } });
   } catch (e) {
     log('enterVR-failed', e.message);
+    xrSession = null; // so Enter VR can be pressed again
     welcomeNote = { key: 'welcome.vrFailed', vars: { msg: e.message } };
     updateWelcome();
   }
