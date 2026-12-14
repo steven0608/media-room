@@ -403,15 +403,21 @@ function placeUiAtHead() {
 // ---------------------------------------------------------------- XR session
 let xrSession = null;
 let placeFrames = 0;
+/** Switch the microphone (back) on if it's allowed and isn't listening. Never asks. */
+async function wakeMic(why) {
+  if (karaoke.autosing || !navigator.mediaDevices?.getUserMedia) return;
+  const result = await karaoke.mic.recover();
+  if (result === 'back') karaoke.voice.connect(karaoke.mic.source);
+  if (result === 'back' || result === 'failed') log('mic-wake', { why, result, error: karaoke.mic.error || null });
+}
+// The Quest stops our recording while another app is in front; coming back switches it on again (below).
+let micLost = 0; // a few tries while you stay in the room, then leave it until you come back
+karaoke.mic.onLost = () => { log('mic-lost'); if (xrSession?.visibilityState === 'visible' && ++micLost <= 3) setTimeout(() => wakeMic('lost'), 1000 * micLost); };
 async function enterVR() {
   engine.unlock();
   // The microphone: switched back on quietly if it was allowed before. Never asked or waited for
   // here (the installed app opens straight into VR); karaoke asks when you first sing.
-  if (!karaoke.autosing && !karaoke.mic.ready && navigator.mediaDevices?.getUserMedia) {
-    karaoke.mic.permission().then((state) => {
-      if (state === 'granted') karaoke.mic.open().then((ok) => { if (ok) karaoke.voice.connect(karaoke.mic.source); });
-    });
-  }
+  wakeMic('enter');
   try {
     log('enterVR');
     const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers'] });
@@ -435,7 +441,7 @@ async function enterVR() {
     });
     renderer.xr.getReferenceSpace()?.addEventListener?.('reset', () => { placeFrames = 5; });
     // Quest system menu (or the headset taken off): pause what's playing, as Meta's store requires.
-    session.addEventListener('visibilitychange', () => { log('vr-visibility', session.visibilityState); if (session.visibilityState !== 'visible') pauseAll(); });
+    session.addEventListener('visibilitychange', () => { log('vr-visibility', session.visibilityState); if (session.visibilityState !== 'visible') pauseAll(); else { micLost = 0; wakeMic('visible'); } });
   } catch (e) {
     log('enterVR-failed', e.message);
     welcomeNote = { key: 'welcome.vrFailed', vars: { msg: e.message } };

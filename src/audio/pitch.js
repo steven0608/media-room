@@ -6,12 +6,16 @@ export class Mic {
   constructor(engine) {
     this.engine = engine;
     this.analyser = null;
+    this.source = null; // one fixed node for the life of the page: a new microphone plugs in behind it
+    this.track = null;
+    this.onLost = () => {};
     this.buf = null;
     this.level = 0;
     this.error = '';
   }
 
-  get ready() { return !!this.analyser; }
+  /** Is it really listening? The Quest ends the recording when another app takes over, so "opened once" isn't enough. */
+  get ready() { return this.track?.readyState === 'live'; }
 
   /**
    * Ask for the microphone. Resolves true/false; one request at a time (asking twice while the
@@ -19,7 +23,7 @@ export class Mic {
    * may not be able to show the question at all, so callers never wait on this for long.
    */
   open() {
-    if (this.analyser) return Promise.resolve(true);
+    if (this.ready) return Promise.resolve(true);
     if (!this.pending) this.pending = this._open().finally(() => { this.pending = null; });
     return this.pending;
   }
@@ -29,6 +33,27 @@ export class Mic {
     this.pending = null;
     this.error = '';
     return this.open();
+  }
+
+  /**
+   * Back in the room after another app: check the microphone still hears, and replace it if not.
+   * Only when it's already allowed, so this never asks. → 'fine' | 'back' | 'failed' | 'skipped'
+   */
+  async recover() {
+    if (this.pending) return 'skipped';
+    if (this.ready && this.track.muted) await new Promise((r) => setTimeout(r, 1500)); // often comes back by itself
+    if (this.ready && !this.track.muted) return 'fine';
+    if ((await this.permission()) !== 'granted') return 'skipped';
+    if (this.pending || (this.ready && !this.track.muted)) return 'skipped'; // someone else got there first
+    this._drop();
+    return (await this.open()) ? 'back' : 'failed';
+  }
+
+  _drop() {
+    if (this.track) { this.track.onended = null; this.track.stop(); }
+    this.input?.disconnect();
+    this.track = this.input = null;
+    this.level = 0;
   }
 
   /** 'granted' | 'denied' | 'prompt' | 'unknown' — without asking. */
@@ -43,12 +68,20 @@ export class Mic {
         audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
       });
       const ctx = this.engine.unlock();
-      this.analyser = ctx.createAnalyser();
-      this.analyser.fftSize = 2048;
-      this.source = ctx.createMediaStreamSource(stream);
-      this.source.connect(this.analyser);
-      this.buf = new Float32Array(this.analyser.fftSize);
-      this.sampleRate = ctx.sampleRate;
+      if (!this.analyser) {
+        this.analyser = ctx.createAnalyser();
+        this.analyser.fftSize = 2048;
+        this.source = ctx.createGain();
+        this.source.connect(this.analyser);
+        this.buf = new Float32Array(this.analyser.fftSize);
+        this.sampleRate = ctx.sampleRate;
+      }
+      this._drop();
+      this.input = ctx.createMediaStreamSource(stream);
+      this.input.connect(this.source);
+      const track = this.track = stream.getAudioTracks()[0];
+      track.onended = () => { if (this.track === track) { this._drop(); this.onLost(); } };
+      this.error = '';
       return true;
     } catch (e) {
       this.error = e.name === 'NotAllowedError' ? 'karaoke.micDenied' : 'karaoke.noMic'; // i18n keys
@@ -58,7 +91,7 @@ export class Mic {
 
   /** → { midi, clarity } or null when nobody is singing. */
   read() {
-    if (!this.analyser) return null;
+    if (!this.ready) return null;
     this.analyser.getFloatTimeDomainData(this.buf);
     let sum = 0;
     for (let i = 0; i < this.buf.length; i++) sum += this.buf[i] * this.buf[i];
