@@ -280,9 +280,19 @@ class Link {
   }
 
   /** A blob: URL for something the browser loads by itself (cover images, subtitles, karaoke audio). */
-  async objectUrl(path) {
+  /**
+   * A hub file as a blob: URL (away from home). Small things (covers, tiles) are kept for the
+   * session; pass { keep: false } for big ones (photos) and revoke the URL yourself when done.
+   * A failed download is not remembered, so the next try asks again.
+   */
+  async objectUrl(path, { keep = true } = {}) {
+    if (!keep) {
+      const r = await this.fetch(path).catch(() => null);
+      return r?.ok ? URL.createObjectURL(await r.blob()) : null;
+    }
     if (this.blobCache.has(path)) return this.blobCache.get(path);
-    const job = this.fetch(path).then(async (r) => (r.ok ? URL.createObjectURL(await r.blob()) : null));
+    const job = this.fetch(path).then(async (r) => (r.ok ? URL.createObjectURL(await r.blob()) : null)).catch(() => null);
+    job.then((u) => { if (!u && this.blobCache.get(path) === job) this.blobCache.delete(path); });
     this.blobCache.set(path, job);
     if (this.blobCache.size > 400) {
       const [k, v] = this.blobCache.entries().next().value;

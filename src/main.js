@@ -30,6 +30,8 @@ import { t as tr, onLang, toggleLang, applyDom, num, errorText, getLang } from '
 import { link } from './link.js';
 import { createHands } from './ui/hands.js';
 import { createLife } from './room/life.js';
+import { createPhotoWall } from './room/photoWall.js';
+import { favorites } from './favorites.js';
 import { demo } from './demo.js';
 import { log } from './log.js';
 import { license } from './license.js';
@@ -40,7 +42,7 @@ const $ = (id) => document.getElementById(id);
 
 // ---------------------------------------------------------------- renderer + scene
 const canvas = $('scene');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' }); // alpha: your room shows through in passthrough
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight, false);
 renderer.xr.enabled = true;
@@ -69,7 +71,12 @@ const screen = createScreen(renderer);
 const reeds = createReeds();
 const environment = createEnvironment();
 const life = createLife(); // lanterns, mist, clouds, leaping fish, birds
-scene.add(sky.group, aurora.mesh, meteors.group, life.group, environment.group, lake.mesh, soundRing.group, deck.group, motes.points, reeds.mesh, screen.group);
+// The lake world. In "My room" (passthrough) it's hidden and your own room shows instead.
+const world = new THREE.Group();
+world.add(sky.group, aurora.mesh, meteors.group, life.group, environment.group, lake.mesh, soundRing.group, deck.group, motes.points, reeds.mesh);
+scene.add(world, screen.group);
+const photoWall = createPhotoWall(renderer); // your photos in frames around the deck
+scene.add(photoWall.group);
 
 // The karaoke microphone rides on your right controller (grip space) in VR.
 const mic = createMic();
@@ -102,7 +109,9 @@ const library = new LibraryPanel({
   pointer,
   sfx,
   onPlayMusic: (items, i, folder) => { setMode('music'); music.play(items, i, folder); library.playingId = music.current?.id; library.dirty = true; },
-  onPlayVideo: (item) => { setMode('cinema'); library.close(); cinema.play(item); },
+  onPlayVideo: (item) => { setMode('cinema'); if (music.playing) music.pause(); library.close(); cinema.play(item); },
+  onShowPhoto: (item, list) => { setMode('cinema', { keepMusic: true }); library.close(); cinema.showPhoto(item, list); },
+  wall: photoWall,
   onKaraoke: (song) => { setMode('karaoke'); library.close(); karaoke.start(song); },
 });
 library.group.position.y = -0.06;
@@ -137,6 +146,16 @@ pointer.add(waterTouch, {
 const screenUv = (hit) => ({ x: hit.uv.x * 1280, y: (1 - hit.uv.y) * 720 });
 // Karaoke: "My voice − / +" and "Echo".
 const screenTarget = () => (mode === 'music' ? music : mode === 'karaoke' ? karaoke : null);
+// Point at a framed photo to light it up; press to see it on the big screen.
+for (const pic of photoWall.pictures) {
+  pointer.add(pic, {
+    onMove: () => photoWall.setHover(pic),
+    onLeave: () => photoWall.setHover(null),
+    onUp: (hit) => { if (hit) { sfx.select(); photoWall.open(pic); } },
+  });
+}
+photoWall.onOpen = (item, list) => { setMode('cinema', { keepMusic: true }); cinema.showPhoto(item, list); };
+
 pointer.add(screen.mesh, {
   onMove: (hit) => { const m = screenTarget(); if (m) { const p = screenUv(hit); m.setHover(m.hit(p.x, p.y)); } },
   onLeave: () => { music.setHover(null); karaoke.setHover(null); },
@@ -145,6 +164,9 @@ pointer.add(screen.mesh, {
 music.onAction = async (key) => {
   const m = music.match;
   if (key === 'library') return openLibrary();
+  if (key === 'resume') { setMode('music'); music.resume(); return; }
+  if (key === 'shuffle') return music.toggleShuffle();
+  if (key === 'fav') { const on = favorites.toggle(music.current); sfx.select(); music.draw(); log('fav', on ? 'add' : 'remove'); return; }
   if (key === 'sing' && m?.karaoke?.ready) {
     setMode('karaoke');
     karaoke.start({ id: m.karaoke.id });
@@ -177,10 +199,12 @@ const consoleUi = createConsole({
       if (empty && !library.isOpen) openLibrary();
     },
     library: () => openLibrary(),
+    view: (v) => setView(v),
     toggle: () => togglePlay(),
     prev: () => (mode === 'cinema' ? cinema.skip(-10) : music.prev()),
     next: () => (mode === 'cinema' ? cinema.skip(+10) : music.next()),
-    volume: (d) => setVolume(engine.volume + d),
+    volume: (d) => { cancelSleepFade(); setVolume(engine.volume + d); },
+    sleep: () => stepSleep(),
   },
 });
 ui.add(consoleUi.group);
@@ -284,14 +308,15 @@ function setVolume(v) {
 engine.volume = store.get('volume', 0.8);
 consoleUi.setVolume(engine.volume);
 
-function setMode(m) {
+function setMode(m, { keepMusic = false } = {}) {
   if (m === mode) return;
+  photoMusicHeld = false;
   const prevMode = mode;
   mode = m;
   room.setMode(m);
   consoleUi.setMode(m);
   consoleUi.setSkipIcons(m === 'cinema');
-  if (m !== 'music' && music.playing) music.pause();
+  if (m !== 'music' && music.playing && !keepMusic) music.pause(); // photos keep your music on
   if (m !== 'cinema' && cinema.playing) cinema.pause();
   if (m !== 'karaoke') karaoke.pause();
   if (m === 'music') screen.setTexture(music.texture);
@@ -311,7 +336,52 @@ function pauseAll() {
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) pauseAll(); });
 
+// ---------------------------------------------------------------- sleep timer
+// Each press: 15 → 30 → 60 → 90 minutes → off. In the last 30 seconds the sound fades away, then
+// everything pauses and the volume goes back to where it was for next time.
+const SLEEP_STEPS = [0, 15, 30, 60, 90];
+let sleepStep = 0, sleepAt = 0, sleepVol = null;
+function stepSleep() {
+  cancelSleepFade();
+  sleepStep = (sleepStep + 1) % SLEEP_STEPS.length;
+  const m = SLEEP_STEPS[sleepStep];
+  sleepAt = m ? Date.now() + m * 60000 : 0;
+  consoleUi.setSleep(m);
+  log('sleep', m);
+}
+function cancelSleepFade() {
+  if (sleepVol == null) return;
+  engine.setVolume(sleepVol); // you touched the volume (or the timer) mid-fade: back to normal
+  consoleUi.setVolume(engine.volume);
+  sleepVol = null;
+}
+setInterval(() => {
+  if (!sleepAt) return;
+  const left = sleepAt - Date.now();
+  if (left <= 0) {
+    pauseAll();
+    cancelSleepFade();
+    sleepAt = 0; sleepStep = 0;
+    consoleUi.setSleep(0);
+    log('sleep-done');
+    return;
+  }
+  if (left < 30000) {
+    if (sleepVol == null) sleepVol = engine.volume;
+    engine.setVolume(sleepVol * (left / 30000));
+  }
+  consoleUi.setSleep(Math.ceil(left / 60000));
+}, 1000);
+
+let photoMusicHeld = false; // music you paused while looking at photos (play brings both back)
 function togglePlay() {
+  // photos with your music behind them: pause / play both together
+  if (mode === 'cinema' && cinema.photo && (music.playing || photoMusicHeld)) {
+    if (music.playing) { music.pause(); cinema.pause(); photoMusicHeld = true; }
+    else { music.toggle(); if (!cinema.slideshow) cinema.toggle(); photoMusicHeld = false; }
+    consoleUi.setPlaying(music.playing);
+    return;
+  }
   if (mode === 'cinema') { if (!cinema.toggle()) library.open('video'); }
   else if (mode === 'karaoke') { if (!karaoke.toggle()) library.open('karaoke'); }
   else { setMode('music'); if (!music.toggle()) library.open('music'); }
@@ -322,14 +392,14 @@ music.onChange = () => {
   consoleUi.setNowPlaying(music.current ? `${music.current.title}${music.current.artist ? ` · ${music.current.artist}` : ''}` : '');
   library.playingId = music.current?.id;
   library.dirty = true;
-  sfx.mediaPlaying = music.playing || cinema.playing;
+  sfx.mediaPlaying = music.playing || (cinema.playing && !cinema.photo); // a silent slideshow keeps the lake's sounds
 };
 cinema.onChange = () => {
   consoleUi.setPlaying(cinema.playing);
   if (cinema.info) consoleUi.setNowPlaying(cinema.info.title);
   // only while in Cinema: leaving it pauses the film, and that must not cover the karaoke board or music
   if (mode === 'cinema') screen.setTexture(cinema.texture, cinema.aspect || 16 / 9);
-  sfx.mediaPlaying = music.playing || cinema.playing;
+  sfx.mediaPlaying = music.playing || (cinema.playing && !cinema.photo); // a silent slideshow keeps the lake's sounds
 };
 karaoke.onChange = () => consoleUi.setPlaying(karaoke.playing);
 
@@ -429,6 +499,54 @@ function comeBack() {
   enterVR({ micFirst: false });
 }
 let entering = false;
+
+/** "1.0.3" < "1.1.0"? */
+function olderThan(a, b) {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); }
+  return false;
+}
+
+// ---------------------------------------------------------------- Lake or My room (passthrough)
+let view = store.get('view', 'lake');
+let arSupported = false;
+let switchingView = false;
+navigator.xr?.isSessionSupported?.('immersive-ar').then((v) => { arSupported = v; }).catch(() => {});
+queueMicrotask(() => applyView()); // once everything below is set up
+function applyView() {
+  // the lake hides only while passthrough is really showing: anywhere else (desktop preview, a
+  // headset without passthrough, a failed switch) you'd be left in an empty black space
+  const room = view === 'room' && !!xrSession && xrSession.environmentBlendMode !== 'opaque';
+  world.visible = !room;
+  // in a real room the screen comes in to half the distance (same size to your eye), clear of walls
+  screen.group.scale.setScalar(room ? 0.5 : 1);
+  screen.halo.visible = !room;
+  consoleUi.setView(view); // the switch shows your choice
+}
+async function setView(v) {
+  if (v === view) return;
+  // passthrough needs a headset that can show it; never leave you in an empty black space
+  if (v === 'room' && renderer.xr.isPresenting && !arSupported) arSupported = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+  if (v === 'room' && renderer.xr.isPresenting && !arSupported) return;
+  // Starting passthrough from a plain VR session needs a real press (trigger or pinch); a finger
+  // poke doesn't count, and trying anyway would drop you out of VR. Say how instead.
+  const needsRestart = v === 'room' && xrSession && xrSession.environmentBlendMode === 'opaque';
+  if (needsRestart && navigator.userActivation && !navigator.userActivation.isActive) {
+    consoleUi.setNowPlaying(tr('view.pressToSwitch'), true);
+    setTimeout(() => consoleUi.setNowPlaying(mode === 'cinema' ? cinema.info?.title : music.current?.title, true), 4000);
+    return;
+  }
+  view = v;
+  store.set('view', v);
+  applyView();
+  log('view', v);
+  // Switching into your room from a plain VR session: start a passthrough session instead.
+  // The button press counts as the tap the headset needs to start it.
+  if (needsRestart) {
+    switchingView = true;
+    await xrSession.end().catch(() => {});
+  }
+}
 async function enterVR({ micFirst = true } = {}) {
   if (xrSession || entering) return;
   entering = true;
@@ -444,9 +562,17 @@ async function startVR(micFirst) {
   if (micFirst) await Promise.race([wakeMic('enter'), new Promise((r) => setTimeout(r, 2000))]);
   try {
     log('enterVR');
-    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers'] });
+    // "My room" needs passthrough (an AR session); the lake works in either, so stay in AR once there
+    const wantAr = view === 'room' && (arSupported || await navigator.xr.isSessionSupported('immersive-ar').catch(() => false));
+    let session;
+    if (wantAr) {
+      session = await navigator.xr.requestSession('immersive-ar', { optionalFeatures: ['local-floor', 'hand-tracking', 'layers'] }).catch((e) => { log('enterAR-failed', e.message); return null; });
+      if (!session) { view = 'lake'; store.set('view', 'lake'); applyView(); }
+    }
+    if (!session) session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking', 'layers'] });
     xrSession = session;
     await renderer.xr.setSession(session);
+    applyView();
     hideOverlays();
     $('hud').classList.add('hidden');
     placeConsole(true);
@@ -458,7 +584,10 @@ async function startVR(micFirst) {
     setFrameRate();
     session.addEventListener('end', () => {
       log('vr-end');
-      xrSession = null; placeConsole(false); ui.position.set(0, CONFIG.seatedEyeHeight, 0); ui.rotation.set(0, 0, 0); rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0);
+      xrSession = null;
+      applyView();
+      if (switchingView) { switchingView = false; enterVR({ micFirst: false }); return; } // straight back in, now with your room
+      placeConsole(false); ui.position.set(0, CONFIG.seatedEyeHeight, 0); ui.rotation.set(0, 0, 0); rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0);
       if (emailAfterExit) { emailAfterExit = false; showEmailCard(); }
       else if (micAfterExit) { micAfterExit = false; showMicCard(); }
       else { showWelcome(); setTimeout(comeBack, 1500); }
@@ -512,11 +641,11 @@ function updateHud() {
   updateTrialBadge();
   const via = link.active ? ` · ${tr(link.state === 'open' && link.route ? `link.route.${link.route}` : `link.state.${link.state}`)}` : '';
   const trial = Number.isFinite(trialLeft) && trialLeft > 0 ? ` · ${tr('trial.hud', { n: Math.ceil(trialLeft) })}` : '';
-  $('hud-status').textContent = `${tr(`mode.${mode}`)}${c ? ` · ${tr('hud.counts', { music: num(c.music), video: num(c.video) })}` : ''}${via}${trial}`;
+  $('hud-status').textContent = `${tr(`mode.${mode}`)}${c ? ` · ${tr(c.photo ? 'hud.countsPhotos' : 'hud.counts', { music: num(c.music), video: num(c.video), photo: num(c.photo || 0) })}` : ''}${via}${trial}`;
 }
 function updateWelcome() {
   const c = libraryCounts;
-  if (c) $('welcome-sub').textContent = demo.active ? tr('demo.welcome', { music: num(c.music), video: num(c.video) }) : c.music || c.video ? tr('welcome.counts', { music: num(c.music), video: num(c.video) }) : tr('welcome.empty');
+  if (c) $('welcome-sub').textContent = demo.active ? tr('demo.welcome', { music: num(c.music), video: num(c.video) }) : c.music || c.video || c.photo ? tr(c.photo ? 'welcome.countsPhotos' : 'welcome.counts', { music: num(c.music), video: num(c.video), photo: num(c.photo || 0) }) : tr('welcome.empty');
   $('enter-vr').textContent = tr(vrState === 'ok' ? 'welcome.enterVr' : vrState === 'none' ? 'welcome.noVr' : 'welcome.checkingVr');
   $('welcome-note').textContent = welcomeNote ? tr(welcomeNote.key, welcomeNote.vars) : '';
 }
@@ -639,6 +768,10 @@ async function connectFlow() {
     routeTimer = setInterval(refresh, 30000);
   }
   libraryCounts = status.library?.counts || null;
+  // An older hub (installed before this room page) can't do everything: hide what it can't, ask to update.
+  library.hub = { photos: libraryCounts?.photo !== undefined, old: !demo.active && olderThan(status.version || '1.0.0', CONFIG.latestHub) };
+  if (library.hub.old) log('hub-old', { version: status.version || '1.0.0' });
+  if (library.hub.photos) photoWall.restore(); // the photos you hung last time, now that the hub can send them
   api('/api/karaoke').then((r) => { hasKaraoke = r.songs.length > 0; }).catch(() => {});
   connectUi.hide();
   updateHud();
@@ -972,7 +1105,7 @@ renderer.setAnimationLoop((now) => {
   }
   const dancing = mediaOn && mode !== 'cinema';
   spectrum.update(dt, dancing, hit);
-  waterTouch.visible = renderer.xr.isPresenting && mode !== 'cinema';
+  waterTouch.visible = renderer.xr.isPresenting && mode !== 'cinema' && view === 'lake';
 
   const pxScale = renderer.xr.isPresenting ? 2.2 : renderer.domElement.height / 900;
   screen.update(t, dt, s, mode === 'cinema' ? 0.6 : 0.3);
@@ -985,6 +1118,7 @@ renderer.setAnimationLoop((now) => {
   life.update(t, dt, s, (x, z, at, k) => lake.touch(x, z, at, k));
   deck.update(t, s, spill, karaoke.micLevel || 0, dancing ? spectrum.range(0, 0.15) : 0);
   environment.update(t, s);
+  photoWall.update(t, dt, s, mode);
   mic.update(renderer.xr.isPresenting && mode === 'karaoke', s.accent, karaoke.micLevel || 0);
   motes.update(t, s, bands, pxScale, spectrum.pulse);
   reeds.update(t, dt, mediaOn ? s : { ...s, glow: s.glow * 0.25 }, engine);
@@ -1012,6 +1146,6 @@ addEventListener('resize', () => {
 });
 
 // Desktop testing hooks (used by automated checks; harmless otherwise)
-window.__room = { pointer, hands, life, consoleUi, layout, applyScreen, spectrum, aurora, soundRing, meteors, motes, connectUi, setMode, music, cinema, karaoke, library, engine, room, lake, enterVR, renderer, scene, camera, get mode() { return mode; } };
+window.__room = { photoWall, setView, togglePlay, sleep: { step: () => stepSleep(), get at() { return sleepAt; }, set at(v) { sleepAt = v; } }, get view() { return view; }, pointer, hands, life, consoleUi, layout, applyScreen, spectrum, aurora, soundRing, meteors, motes, connectUi, setMode, music, cinema, karaoke, library, engine, room, lake, enterVR, renderer, scene, camera, get mode() { return mode; } };
 
 boot();

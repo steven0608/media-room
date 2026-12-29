@@ -100,6 +100,7 @@ export function createScreen(renderer) {
     group,
     width, height,
     mesh, // for pointer hits (buttons drawn on the screen)
+    halo, // the glow behind it (hidden in My room: an additive haze over a real room looks grey)
     /** Average picture colour, smoothed — used to light the water/deck. */
     light: avg,
     setTexture(tex, aspect = 16 / 9) {

@@ -5,6 +5,10 @@ export const CONFIG = {
   remote: { signal: 'https://media-room-signal.media-room-signal.workers.dev' },
   // Where new users get the hub — short enough to type on a PC (shown in the headset).
   getHubAddress: 'stillwaterhub.pages.dev',
+  // The hub version this room page was made with: an older hub is asked (gently) to update.
+  latestHub: '1.1.0',
+  // Phone Link: photos and videos from your phone (the shared ZenBa service on the Wakehug server).
+  phoneLink: { server: 'https://wakehug-proxy-ad6ngwwbqq-uc.a.run.app', app: 'stillwater' },
 
   // Where you sit: the deck's centre, eye height for the desktop preview.
   seatedEyeHeight: 1.2,

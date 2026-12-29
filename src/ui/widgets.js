@@ -40,6 +40,12 @@ const ICONS = {
   rewind: (c, s) => { c.beginPath(); c.moveTo(s * 0.5, s * 0.3); c.lineTo(s * 0.25, s * 0.5); c.lineTo(s * 0.5, s * 0.7); c.fill(); c.beginPath(); c.moveTo(s * 0.75, s * 0.3); c.lineTo(s * 0.5, s * 0.5); c.lineTo(s * 0.75, s * 0.7); c.fill(); },
   forward: (c, s) => { c.beginPath(); c.moveTo(s * 0.5, s * 0.3); c.lineTo(s * 0.75, s * 0.5); c.lineTo(s * 0.5, s * 0.7); c.fill(); c.beginPath(); c.moveTo(s * 0.25, s * 0.3); c.lineTo(s * 0.5, s * 0.5); c.lineTo(s * 0.25, s * 0.7); c.fill(); },
   subs: (c, s) => { c.lineWidth = s * 0.06; c.beginPath(); c.roundRect(s * 0.2, s * 0.3, s * 0.6, s * 0.4, s * 0.06); c.stroke(); c.fillRect(s * 0.3, s * 0.52, s * 0.18, s * 0.06); c.fillRect(s * 0.52, s * 0.52, s * 0.18, s * 0.06); },
+  // the lake: a moon over two waves
+  lake: (c, s) => { c.beginPath(); c.arc(s * 0.62, s * 0.32, s * 0.09, 0, 7); c.fill(); c.lineWidth = s * 0.06; c.lineCap = 'round'; for (const y of [0.56, 0.7]) { c.beginPath(); c.moveTo(s * 0.22, s * y); c.bezierCurveTo(s * 0.36, s * (y - 0.08), s * 0.44, s * (y + 0.08), s * 0.56, s * y); c.bezierCurveTo(s * 0.66, s * (y - 0.08), s * 0.72, s * (y + 0.06), s * 0.8, s * y); c.stroke(); } },
+  // your room: a sofa
+  room: (c, s) => { c.beginPath(); c.roundRect(s * 0.24, s * 0.34, s * 0.52, s * 0.22, s * 0.05); c.fill(); c.beginPath(); c.roundRect(s * 0.18, s * 0.46, s * 0.64, s * 0.18, s * 0.06); c.fill(); c.fillRect(s * 0.24, s * 0.64, s * 0.06, s * 0.08); c.fillRect(s * 0.7, s * 0.64, s * 0.06, s * 0.08); },
+  // sleep timer: a crescent moon and a small z
+  sleep: (c, s) => { c.beginPath(); c.arc(s * 0.46, s * 0.54, s * 0.22, 0, 7); c.fill(); c.globalCompositeOperation = 'destination-out'; c.beginPath(); c.arc(s * 0.56, s * 0.46, s * 0.19, 0, 7); c.fill(); c.globalCompositeOperation = 'source-over'; c.lineWidth = s * 0.05; c.lineJoin = 'round'; c.beginPath(); c.moveTo(s * 0.62, s * 0.24); c.lineTo(s * 0.76, s * 0.24); c.lineTo(s * 0.62, s * 0.38); c.lineTo(s * 0.76, s * 0.38); c.stroke(); },
   stop: (c, s) => { c.beginPath(); c.roundRect(s * 0.3, s * 0.3, s * 0.4, s * 0.4, s * 0.05); c.fill(); },
 };
 

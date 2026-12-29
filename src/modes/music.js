@@ -8,6 +8,7 @@ import { t, onLang, lyricsScript } from '../i18n.js';
 import { link } from '../link.js';
 import { playStream, AUDIO_MIME } from '../mse.js';
 import { demo } from '../demo.js';
+import { favorites } from '../favorites.js';
 
 const W = 1280, H = 720;
 
@@ -34,7 +35,22 @@ export class MusicMode {
     this.audio.addEventListener('ended', () => this.next(true));
     this.audio.addEventListener('play', () => this._changed());
     this.audio.addEventListener('pause', () => this._changed());
+    this.audio.addEventListener('streamerror', () => this._recover());
+    // stuck waiting for data for a long time over the link: the connection died quietly
+    this.audio.addEventListener('waiting', () => {
+      clearTimeout(this.stallTimer);
+      if (link.active) this.stallTimer = setTimeout(() => { if (this.audio.readyState < 3 && !this.audio.paused) this._recover(); }, 12000);
+    });
+    this.audio.addEventListener('playing', () => clearTimeout(this.stallTimer));
+    // where you are in the song, every few seconds, so play after reopening carries on from there
+    this.audio.addEventListener('timeupdate', () => {
+      const now = performance.now();
+      if (!this.current || now - (this.posSaved || 0) < 5000) return;
+      this.posSaved = now;
+      store.set('music.pos', { id: this.current.id, t: Math.floor(this.time) });
+    });
     this.audio.addEventListener('error', () => {
+      if (this.recovering || (link.active && this.retries < 3 && this.current)) return this._recover();
       this.error = 'music.cantPlay';
       this._changed();
       setTimeout(() => this.next(true), 1500);
@@ -48,15 +64,49 @@ export class MusicMode {
 
   play(items, index, folder) {
     this.queue = items.slice();
+    this.ordered = null;
     this.folder = folder || null;
+    if (this.shuffle) { this._shuffleFrom(index); index = 0; }
     this._load(index, 0);
   }
 
-  _load(i, startAt = 0) {
+  get shuffle() { return !!store.get('music.shuffle', false); }
+
+  /** Put the song at `i` first and the rest in random order (the original order is kept for "off"). */
+  _shuffleFrom(i) {
+    this.ordered = this.queue.slice();
+    const first = this.queue[i];
+    const rest = this.queue.filter((_, j) => j !== i);
+    for (let j = rest.length - 1; j > 0; j--) { const k = Math.floor(Math.random() * (j + 1)); [rest[j], rest[k]] = [rest[k], rest[j]]; }
+    this.queue = first ? [first, ...rest] : rest;
+    this.index = 0;
+  }
+
+  /** Shuffle on/off for this queue and from now on. The song playing keeps playing. */
+  toggleShuffle() {
+    const on = !this.shuffle;
+    store.set('music.shuffle', on);
+    if (!this.queue.length) return this.draw();
+    if (on) this._shuffleFrom(this.index);
+    else if (this.ordered) {
+      const cur = this.current;
+      this.queue = this.ordered;
+      this.ordered = null;
+      this.index = Math.max(0, this.queue.findIndex((x) => x.id === cur?.id));
+    }
+    store.set('lastMusic', { queue: this.queue.slice(0, 500), index: this.index, folder: this.folder });
+    this.draw();
+  }
+
+  _load(i, startAt = 0, { again = false } = {}) {
     if (!this.queue.length) return;
     this.index = (i + this.queue.length) % this.queue.length;
     const it = this.current;
     this.error = '';
+    if (!again) this.retries = 0;
+    clearTimeout(this.stallTimer);
+    // over the link the stream starts at startAt, so the element's clock starts at 0
+    this.offset = link.active ? startAt || 0 : 0;
     this.engine.attach(this.audio);
     this.stream?.stop();
     this.stream = null;
@@ -67,11 +117,31 @@ export class MusicMode {
     }
     this.audio.play().catch(() => {});
     store.set('lastMusic', { queue: this.queue.slice(0, 500), index: this.index, folder: this.folder });
+    if (again) return this._changed();
     this.match = null;
     this.lineIdx = -1;
     this._fetchLyrics(it);
     this.refreshMatch();
     this._changed();
+  }
+
+  /** Where the song is, in seconds from its start (over the link the element's clock starts later). */
+  get time() { return (this.offset || 0) + (this.audio.currentTime || 0); }
+
+  /**
+   * Away from home the song comes through the link. If the link drops (Wi-Fi blip, the headset
+   * slept) carry on from the same spot once it's back, a few times, before giving up.
+   */
+  _recover() {
+    if (!link.active || !this.current || this.recovering) return;
+    if ((this.retries || 0) >= 3) { this.error = 'music.cantPlay'; this._changed(); setTimeout(() => this.next(true), 1500); return; }
+    this.retries = (this.retries || 0) + 1;
+    this.recovering = true;
+    const id = this.current.id, at = Math.floor(this.time);
+    setTimeout(() => {
+      this.recovering = false;
+      if (this.current?.id === id) this._load(this.index, at, { again: true });
+    }, 1200 * this.retries);
   }
 
   async _fetchLyrics(it) {
@@ -114,7 +184,10 @@ export class MusicMode {
     if (!last?.queue?.length) return false;
     this.queue = last.queue;
     this.folder = last.folder;
-    this._load(last.index || 0, 0);
+    const i = Math.min(last.index || 0, this.queue.length - 1), it = this.queue[i];
+    const p = store.get('music.pos', null);
+    const at = p && it && p.id === it.id && p.t > 5 && (!it.duration || p.t < it.duration - 10) ? p.t : 0;
+    this._load(i, at);
     return true;
   }
 
@@ -129,7 +202,7 @@ export class MusicMode {
   next() { if (this.queue.length) this._load(this.index + 1); }
   prev() {
     if (!this.queue.length) return;
-    if (this.audio.currentTime > 4) { if (link.active) this._load(this.index); else this.audio.currentTime = 0; }
+    if (this.time > 4) { if (link.active) this._load(this.index); else this.audio.currentTime = 0; }
     else this._load(this.index - 1);
   }
 
@@ -155,7 +228,7 @@ export class MusicMode {
   _currentLine() {
     const ly = this.lyrics;
     if (!ly?.synced || !ly.lines?.length) return -1;
-    const time = this.audio.currentTime;
+    const time = this.time;
     let i = -1;
     for (let k = 0; k < ly.lines.length && ly.lines[k].t <= time + 0.15; k++) i = k;
     return i;
@@ -191,6 +264,24 @@ export class MusicMode {
       ctx.font = font(30);
       ctx.fillText(t('music.pickHint'), W / 2, H / 2 - 30);
       this.regions.push(bigButton(ctx, t('lib.openBig'), W / 2, H / 2 + 70, this.hover?.key === 'library'));
+      // …or carry on with what you were listening to last time
+      const last = store.get('lastMusic', null);
+      const song = last?.queue?.[Math.min(last.index || 0, last.queue.length - 1)];
+      if (song) {
+        ctx.font = font(30, 650);
+        const label = ellipsize(ctx, t('music.carryOn', { title: song.title }), W - 360);
+        const w = Math.ceil(ctx.measureText(label).width) + 80, h = 62, x = W / 2 - w / 2, y = H / 2 + 150;
+        const hov = this.hover?.key === 'resume';
+        roundRect(ctx, x, y, w, h, h / 2);
+        ctx.fillStyle = hov ? '#5ce1e6' : 'rgba(92,225,230,0.14)';
+        ctx.fill();
+        ctx.strokeStyle = '#5ce1e6'; ctx.lineWidth = 2;
+        roundRect(ctx, x, y, w, h, h / 2);
+        ctx.stroke();
+        ctx.fillStyle = hov ? '#071318' : '#e8ecff';
+        ctx.fillText(label, W / 2, y + h / 2 + 1);
+        this.regions.push({ key: 'resume', x, y, w, h });
+      }
       this.texture.needsUpdate = true;
       return;
     }
@@ -223,8 +314,8 @@ export class MusicMode {
     ctx.fillText(ellipsize(ctx, [it.artist, it.album].filter(Boolean).join(' · ') || '—', tw), tx, cy + 158);
 
     // --- progress
-    const dur = Number.isFinite(this.audio.duration) ? this.audio.duration : it.duration || 0;
-    const cur = this.audio.currentTime || 0;
+    const dur = it.duration || (Number.isFinite(this.audio.duration) ? (this.offset || 0) + this.audio.duration : 0);
+    const cur = this.time;
     const py = cy + 196;
     roundRect(ctx, tx, py, tw, 10, 5);
     ctx.fillStyle = 'rgba(255,255,255,0.12)';
@@ -285,6 +376,62 @@ export class MusicMode {
     }
     const vids = this.match?.videos || [];
     if (vids.length) pill('video', t('action.video'), '#ffb35c');
+    // --- shuffle: a small switch in the top-right corner of the card
+    let right = tx + tw;
+    if (this.queue.length > 2) {
+      const on = this.shuffle, hov = this.hover?.key === 'shuffle';
+      const label = t(on ? 'action.shuffleOn' : 'action.shuffleOff');
+      ctx.font = font(24, 650);
+      const sw = Math.ceil(ctx.measureText(label).width) + 64, sh = 46, sx = tx + tw - sw, sy = cy - 2;
+      right = sx - 12;
+      roundRect(ctx, sx, sy, sw, sh, sh / 2);
+      ctx.fillStyle = hov ? '#5ce1e6' : on ? 'rgba(92,225,230,0.18)' : 'rgba(255,255,255,0.06)';
+      ctx.fill();
+      ctx.strokeStyle = on ? '#5ce1e6' : '#59628a';
+      ctx.lineWidth = 2;
+      roundRect(ctx, sx, sy, sw, sh, sh / 2);
+      ctx.stroke();
+      // two crossing arrows
+      ctx.strokeStyle = hov ? '#071318' : on ? '#5ce1e6' : '#9aa3c7';
+      ctx.lineWidth = 3;
+      const ix = sx + 18, iy = sy + sh / 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(ix, iy - 7); ctx.bezierCurveTo(ix + 9, iy - 7, ix + 9, iy + 7, ix + 18, iy + 7);   // crossing paths
+      ctx.moveTo(ix, iy + 7); ctx.bezierCurveTo(ix + 9, iy + 7, ix + 9, iy - 7, ix + 18, iy - 7);
+      ctx.moveTo(ix + 13, iy + 2); ctx.lineTo(ix + 18, iy + 7); ctx.lineTo(ix + 13, iy + 12);        // arrowheads
+      ctx.moveTo(ix + 13, iy - 12); ctx.lineTo(ix + 18, iy - 7); ctx.lineTo(ix + 13, iy - 2);
+      ctx.stroke();
+      ctx.lineCap = 'butt';
+      ctx.fillStyle = hov ? '#071318' : on ? '#e8ecff' : '#9aa3c7';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, sx + 46, iy + 1);
+      ctx.textBaseline = 'alphabetic';
+      this.regions.push({ key: 'shuffle', x: sx, y: sy - 4, w: sw, h: sh + 8 });
+    }
+    // --- favourite: a heart beside it (songs from your library)
+    const song = this.current;
+    if (favorites.canSave(song)) {
+      const on = favorites.has(song.id), hov = this.hover?.key === 'fav';
+      const d = 46, hx = right - d, hy = cy - 2;
+      roundRect(ctx, hx, hy, d, d, d / 2);
+      ctx.fillStyle = hov ? '#ff6b9a' : on ? 'rgba(255,107,154,0.18)' : 'rgba(255,255,255,0.06)';
+      ctx.fill();
+      ctx.strokeStyle = on || hov ? '#ff6b9a' : '#59628a';
+      ctx.lineWidth = 2;
+      roundRect(ctx, hx, hy, d, d, d / 2);
+      ctx.stroke();
+      const x = hx + d / 2, y = hy + d / 2 + 1, r = 7.5;
+      ctx.beginPath(); // heart: two lobes and a point
+      ctx.moveTo(x, y + r * 1.25);
+      ctx.bezierCurveTo(x - r * 2.2, y - r * 0.1, x - r * 1.1, y - r * 1.8, x, y - r * 0.55);
+      ctx.bezierCurveTo(x + r * 1.1, y - r * 1.8, x + r * 2.2, y - r * 0.1, x, y + r * 1.25);
+      ctx.closePath();
+      if (on) { ctx.fillStyle = hov ? '#071318' : '#ff6b9a'; ctx.fill(); }
+      else { ctx.strokeStyle = hov ? '#071318' : '#9aa3c7'; ctx.lineWidth = 2.5; ctx.stroke(); }
+      this.regions.push({ key: 'fav', x: hx - 4, y: hy - 4, w: d + 8, h: d + 8, label: t(on ? 'action.unfav' : 'action.fav') });
+    }
     ctx.textBaseline = 'alphabetic';
 
     // --- lyrics band
@@ -321,7 +468,10 @@ export class MusicMode {
       return;
     }
     if (!ly.lines?.length) {
-      ctx.fillStyle = '#5d6488'; ctx.font = font(26); ctx.fillText(t('music.noLyrics'), W / 2, top + 140);
+      // said once, then it fades away: an instrumental shouldn't carry an "error" all song long
+      ly.noneAt ||= performance.now();
+      const a = 1 - (performance.now() - ly.noneAt - 5000) / 1500;
+      if (a > 0) { ctx.globalAlpha = Math.min(1, a); ctx.fillStyle = '#5d6488'; ctx.font = font(26); ctx.fillText(t('music.noLyrics'), W / 2, top + 140); ctx.globalAlpha = 1; }
       return;
     }
     const lines = ly.lines;

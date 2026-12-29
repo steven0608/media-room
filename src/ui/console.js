@@ -10,8 +10,8 @@ const P = CONFIG.palette;
 
 export function createConsole({ pointer, sfx, actions }) {
   const group = new THREE.Group();
-  const plate = makePlate(0.46, 0.29, 0.035);
-  plate.position.z = -0.012;
+  const plate = makePlate(0.46, 0.365, 0.035);
+  plate.position.set(0, -0.0375, -0.012);
   group.add(plate);
 
   const B = (opts) => { const b = makeButton(pointer, sfx, opts); group.add(b.group); return b; };
@@ -41,21 +41,36 @@ export function createConsole({ pointer, sfx, actions }) {
   const vup = B({ w: 0.05, h: 0.05, icon: 'plus', onClick: () => actions.volume(+0.1) });
   vdown.group.position.set(-0.185, -0.07, 0);
   vup.group.position.set(-0.035, -0.07, 0);
-  const lang = B({ w: 0.058, h: 0.05, label: t('lang.switch'), accent: P.cyan, onClick: () => toggleLang() });
+  const lang = B({ w: 0.072, h: 0.05, label: t('lang.switch'), accent: P.cyan, onClick: () => toggleLang() });
   lang.group.position.set(0.188, -0.07, 0);
+  // row 4: where you are: by the lake, or in your own room (passthrough)
+  const views = {
+    lake: B({ w: 0.135, h: 0.05, icon: 'lake', label: t('view.lake'), accent: P.cyan, onClick: () => actions.view('lake') }),
+    room: B({ w: 0.135, h: 0.05, icon: 'room', label: t('view.room'), accent: P.amber, onClick: () => actions.view('room') }),
+  };
+  views.lake.group.position.set(-0.145, -0.145, 0);
+  views.room.group.position.set(0, -0.145, 0);
+  // …and a sleep timer: each press steps 15 / 30 / 60 / 90 minutes / off
+  let sleepMin = 0;
+  const sleep = B({ w: 0.135, h: 0.05, icon: 'sleep', label: t('sleep.off'), accent: P.magenta, onClick: () => actions.sleep() });
+  sleep.group.position.set(0.145, -0.145, 0);
+
   const vol = canvasTexture(256, 48);
   const volBar = new THREE.Mesh(new THREE.PlaneGeometry(0.085, 0.016), new THREE.MeshBasicMaterial({ map: vol.tex, transparent: true }));
   volBar.position.set(-0.11, -0.07, 0.002);
   group.add(volBar);
   const np = canvasTexture(384, 96);
-  const npLabel = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.0325), new THREE.MeshBasicMaterial({ map: np.tex, transparent: true }));
-  npLabel.position.set(0.087, -0.07, 0.002);
+  const npLabel = new THREE.Mesh(new THREE.PlaneGeometry(0.12, 0.03), new THREE.MeshBasicMaterial({ map: np.tex, transparent: true }));
+  npLabel.position.set(0.082, -0.07, 0.002);
   group.add(npLabel);
 
   let lastVol = -1, lastNp = null;
   const api = {
     group,
     setMode(m) { for (const [k, b] of Object.entries(modes)) b.setActive(k === m); },
+    setView(v) { for (const [k, b] of Object.entries(views)) b.setActive(k === v); },
+    /** Minutes left on the sleep timer (0 = off). */
+    setSleep(min) { sleepMin = min; sleep.setActive(min > 0); sleep.setLabel(min > 0 ? t('sleep.on', { m: min }) : t('sleep.off')); },
     setPlaying(on) { play.setIcon(on ? 'pause' : 'play'); },
     setSkipIcons(cinema) { prev.setIcon(cinema ? 'rewind' : 'prev'); next.setIcon(cinema ? 'forward' : 'next'); },
     setVolume(v) {
@@ -84,6 +99,8 @@ export function createConsole({ pointer, sfx, actions }) {
     for (const k of Object.keys(modes)) modes[k].setLabel(t(`mode.${k}`));
     library.setLabel(t('console.library'));
     lang.setLabel(t('lang.switch'));
+    for (const k of Object.keys(views)) views[k].setLabel(t(`view.${k}`));
+    api.setSleep(sleepMin);
     api.setNowPlaying(lastNp, true);
   });
   return api;

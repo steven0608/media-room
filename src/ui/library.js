@@ -8,12 +8,18 @@ import { log } from '../log.js';
 import { Spring } from './widgets.js';
 import { canvasTexture, font, ellipsize, roundRect, drawPlaceholder, drawCover, getImage, fmtTime } from './text.js';
 import { t, onLang } from '../i18n.js';
+import { CONFIG } from '../config.js';
+import { phone } from '../phone.js';
+import { recentVideos } from '../modes/cinema.js';
+import { favorites } from '../favorites.js';
+
+const FAVS = '__favs'; // the Favourites folder at the top of Music (kept on the headset)
 
 const W = 1792, H = 944;
 const PAD = 48, HEADER = 196, GAP = 26, COLS = 6;
 const TILE = Math.floor((W - PAD * 2 - GAP * (COLS - 1)) / COLS);
 const ROW_H = 96;
-const TABS = ['search', 'music', 'video', 'karaoke', 'nas']; // nas: browse any NAS folder live, not just scanned ones
+const TABS = ['search', 'music', 'video', 'photo', 'karaoke', 'nas', 'phone']; // nas: browse any NAS folder live; phone: Phone Link photos/videos
 // Find (KTV style): tap the first letters of a title or singer. A fixed keypad on the left, results on the right.
 const KP_W = 600, KEY_COLS = 7, KEY_GAP = 12, KEY_H = 100;
 const KEYS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'del', 'clear'];
@@ -34,9 +40,12 @@ function wrapText(ctx, text, cx, cy, maxW, lineH) {
 }
 
 export class LibraryPanel {
-  constructor({ pointer, sfx, onPlayMusic, onPlayVideo, onKaraoke }) {
+  constructor({ pointer, sfx, onPlayMusic, onPlayVideo, onKaraoke, onShowPhoto, wall }) {
     this.sfx = sfx;
-    this.cb = { onPlayMusic, onPlayVideo, onKaraoke };
+    this.cb = { onPlayMusic, onPlayVideo, onKaraoke, onShowPhoto };
+    this.wall = wall; // the photo wall on the deck: { key, hang(items, key), takeDown() }
+    this.hub = { photos: true, old: false }; // what the connected hub can do (set once it's known)
+    this.phoneT = 0;
     this.tab = 'music';
     this.folder = { music: null, video: null, nas: '' };
     this.addState = ''; // '' | 'adding' | 'added' (Add to library, NAS folders tab)
@@ -48,6 +57,8 @@ export class LibraryPanel {
     this.hover = null;
     this.openT = 0;
     this.isOpen = false;
+    // a song added to / taken out of Favourites: the list you're looking at follows
+    favorites.onChange(() => { if (this.isOpen && this.tab === 'music' && (!this.folder.music || this.folder.music === FAVS)) this.load(true); });
     this.dirty = true;
     this.regions = [];
     this.playingId = null;
@@ -153,8 +164,20 @@ export class LibraryPanel {
         data = { crumbs: [], folders: [], items: [...busy, ...r.songs.map((s) => ({ ...s, kind: 'karaoke' }))] };
       } else if (tab === 'nas') {
         data = await api(`/api/nas/browse?path=${encodeURIComponent(this.folder.nas || '')}`);
+      } else if (tab === 'phone') {
+        // Works without the hub: the phone's photos come through the Phone Link service.
+        if (!quiet || phone.state.phones == null) await phone.sync();
+        if (!phone.state.phones && !phone.state.error && (!phone.state.code || phone.state.codeExpires < Date.now() + 30_000)) await phone.newCode();
+        data = { crumbs: [], folders: [], items: await phone.items(), phone: { ...phone.state } };
+      } else if (tab === 'music' && this.folder.music === FAVS) {
+        data = { folder: null, crumbs: [{ id: null, name: t('mode.music') }, { id: FAVS, name: t('lib.favs') }], folders: [], items: favorites.list() };
       } else {
         data = await api(`/api/library/${tab}${this.folder[tab] ? `?folder=${this.folder[tab]}` : ''}`);
+        // Your favourite songs, as the first folder in Music
+        const favs = tab === 'music' && !this.folder.music ? favorites.list() : [];
+        if (favs.length) data.folders = [{ id: FAVS, name: t('lib.favs'), count: favs.length, cover: favs.find((f) => f.cover)?.cover || null, favs: true }, ...(data.folders || [])];
+        // Films you stopped part-way, at the top of Videos
+        if (tab === 'video' && !this.folder.video) data.continue = recentVideos().slice(0, COLS);
       }
       if (tab !== this.tab) return;
       this.data = data;
@@ -254,7 +277,8 @@ export class LibraryPanel {
     // header: tabs, back, close
     let x = PAD;
     this.ctx.font = font(32, 650);
-    for (const id of TABS) {
+    if (this.tab === 'photo' && !this.hub.photos) this.tab = 'music';
+    for (const id of TABS.filter((x) => x !== 'photo' || this.hub.photos)) {
       const label = t(`lib.${id}`);
       const w = Math.ceil(this.ctx.measureText(label).width) + 64;
       regions.push({ key: `tab:${id}`, x, y: 40, w, h: 64, header: true, kind: 'tab', id, label, action: () => { if (this.tab !== id) { this.tab = id; this.sfx.select(); this.load(); } } });
@@ -268,6 +292,41 @@ export class LibraryPanel {
       const canAdd = d.canAdd && !this.addState;
       regions.push({ key: 'add', x: W - PAD - w, y: 122, w, h: 52, header: true, kind: canAdd ? 'add' : 'info', label, action: canAdd ? () => this.addToLibrary() : null });
     }
+    if (this.tab === 'phone' && d?.phone?.phones && !d.phone.code) {
+      this.ctx.font = font(28, 600);
+      const label = t('phone.addPhone');
+      const w = Math.ceil(this.ctx.measureText(label).width) + 56;
+      regions.push({ key: 'phone:add', x: W - PAD - w, y: 122, w, h: 52, header: true, kind: 'add', label, action: () => { this.sfx.select(); phone.newCode().then(() => this.load(true)); } });
+    }
+    // Photos (and phone photos): hang the ones you're looking at on the deck, or take them down.
+    const wallPhotos = this.tab === 'photo' ? (d?.items || []).filter((it) => it.kind === 'photo')
+      : this.tab === 'phone' ? (d?.items || []).filter((it) => it.kind === 'phone-photo') : [];
+    if (this.wall && wallPhotos.length) {
+      const k = this.tab === 'phone' ? 'phone' : `photo:${this.folder.photo ?? ''}`;
+      const up = this.wall.key === k;
+      this.ctx.font = font(28, 600);
+      const label = t(up ? 'wall.takeDown' : 'wall.hang');
+      const w = Math.ceil(this.ctx.measureText(label).width) + 56;
+      const right = regions.find((r) => r.key === 'phone:add');
+      const x = (right ? right.x - 14 : W - PAD) - w;
+      regions.push({ key: 'wall', x, y: 122, w, h: 52, header: true, kind: 'add', label, action: () => {
+        this.sfx.select();
+        if (up) this.wall.takeDown(); else this.wall.hang(wallPhotos, k);
+        this.dirty = true;
+      } });
+    }
+    // Unpair every phone (asks twice: the first press only arms it for a few seconds).
+    if (this.tab === 'phone' && d?.phone?.phones && !d.phone.code) {
+      this.ctx.font = font(28, 600);
+      const armed = this.forgetArmed > Date.now();
+      const label = t(armed ? 'phone.forgetSure' : 'phone.forget');
+      regions.push({ key: 'phone:forget', x: PAD, y: 122, w: Math.ceil(this.ctx.measureText(label).width) + 48, h: 52, header: true, kind: 'back', label, action: () => {
+        this.sfx.select();
+        if (this.forgetArmed > Date.now()) { this.forgetArmed = 0; phone.forget().then(() => this.load(true)); }
+        else { this.forgetArmed = Date.now() + 4000; setTimeout(() => { this.dirty = true; }, 4100); }
+        this.dirty = true;
+      } });
+    }
     if (d?.crumbs?.length > 1 && this.tab !== 'karaoke') {
       const parent = d.crumbs[d.crumbs.length - 2];
       this.ctx.font = font(28, 600);
@@ -278,7 +337,23 @@ export class LibraryPanel {
     const tiles = [];
     const folders = d?.folders || [];
     const items = d?.items || [];
-    const thumbH = this.tab === 'video' ? Math.round(TILE * 9 / 16) : TILE;
+    const thumbH = this.tab === 'video' ? Math.round(TILE * 9 / 16) : this.tab === 'photo' ? Math.round(TILE * 3 / 4) : TILE;
+    // An older hub on the PC: one quiet line asking to update it
+    if (this.hub.old && (this.tab === 'music' || this.tab === 'video') && !this.folder[this.tab]) {
+      tiles.push({ key: 'label:hubOld', kind: 'label', label: t('hub.update', { address: CONFIG.getHubAddress }), quiet: true, i: 0, x: PAD, y, w: W - PAD * 2, h: 40 });
+      y += 52;
+    }
+    if (d?.continue?.length) {
+      tiles.push({ key: 'label:continue', kind: 'label', label: t('lib.continue'), i: 0, x: PAD, y, w: W - PAD * 2, h: 44 });
+      y += 56;
+      const vh = Math.round(TILE * 9 / 16);
+      d.continue.forEach((it, i) => {
+        tiles.push({ key: `c:${it.id}`, kind: 'tile', data: it, i, thumbH: vh, x: PAD + i * (TILE + GAP), y, w: TILE, h: vh + 70, action: () => this.cb.onPlayVideo(it) });
+      });
+      y += vh + 86 + GAP + 10;
+      tiles.push({ key: 'label:all', kind: 'label', label: t('lib.allVideos'), i: 1, x: PAD, y, w: W - PAD * 2, h: 44 });
+      y += 56;
+    }
     folders.forEach((f, i) => {
       const c = i % COLS, r = Math.floor(i / COLS);
       tiles.push({ key: `f:${f.id}`, kind: 'folder', data: f, i, x: PAD + c * (TILE + GAP), y: y + r * (TILE + 86 + GAP), w: TILE, h: TILE + 70, action: () => { this.sfx.select(); this.go(f.id); } });
@@ -303,6 +378,20 @@ export class LibraryPanel {
           action: () => (it.kind === 'video' ? this.cb.onPlayVideo(it) : this.cb.onPlayMusic(songs, songs.indexOf(it), null)) });
       });
       y += items.length * (ROW_H + 10);
+    } else if (this.tab === 'phone') {
+      const ph = d?.phone || {};
+      if (!ph.phones || ph.code || ph.error) {
+        tiles.push({ key: 'phone:pair', kind: 'pair', data: ph, i: 0, x: PAD, y, w: W - PAD * 2, h: 250, action: ph.error ? () => { this.sfx.select(); this.load(); } : null });
+        y += 250 + GAP;
+      }
+      const th = Math.round(TILE * 3 / 4);
+      const photos = items.filter((it) => it.kind === 'phone-photo');
+      items.forEach((it, i) => {
+        const c = i % COLS, r = Math.floor(i / COLS);
+        tiles.push({ key: `i:${it.id}`, kind: 'tile', data: it, i: i + 1, thumbH: th, x: PAD + c * (TILE + GAP), y: y + r * (th + 86 + GAP), w: TILE, h: th + 70,
+          action: () => (it.kind === 'phone-video' ? this.cb.onPlayVideo(it) : this.cb.onShowPhoto?.(it, photos)) });
+      });
+      if (items.length) y += Math.ceil(items.length / COLS) * (th + 86 + GAP);
     } else if (this.tab === 'nas') {
       const vids = items.filter((it) => it.kind === 'video');
       const songs = items.filter((it) => it.kind === 'music');
@@ -331,7 +420,7 @@ export class LibraryPanel {
         tiles.push({
           key: `i:${it.id}`, kind: 'tile', data: it, i: i + folders.length, thumbH,
           x: PAD + c * (TILE + GAP), y: y + r * (thumbH + 86 + GAP), w: TILE, h: thumbH + 70,
-          action: () => (it.kind === 'job' ? null : this.tab === 'karaoke' ? this.cb.onKaraoke(it) : this.cb.onPlayVideo(it)),
+          action: () => (it.kind === 'job' ? null : it.kind === 'photo' ? this.cb.onShowPhoto?.(it, items) : this.tab === 'karaoke' ? this.cb.onKaraoke(it) : this.cb.onPlayVideo(it)),
         });
       });
       if (items.length) y += Math.ceil(items.length / COLS) * (thumbH + 86 + GAP);
@@ -352,7 +441,7 @@ export class LibraryPanel {
     for (const r of this.regions) if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return r;
     if (y < HEADER) return null;
     const cy = y + this.scroll;
-    for (const tile of this.tiles || []) if (x >= tile.x && x <= tile.x + tile.w && cy >= tile.y && cy <= tile.y + tile.h) return tile;
+    for (const tile of this.tiles || []) if (tile.kind !== 'label' && x >= tile.x && x <= tile.x + tile.w && cy >= tile.y && cy <= tile.y + tile.h) return tile;
     return null;
   }
 
@@ -388,7 +477,9 @@ export class LibraryPanel {
       const lift = hov ? 6 : 0;
       ctx.save();
       ctx.translate(0, (1 - appear) * 30 - lift);
-      if (tile.kind === 'row') this._drawRow(tile, ty, hov);
+      if (tile.kind === 'label') { ctx.fillStyle = tile.quiet ? '#9aa3c7' : '#ffb35c'; ctx.font = font(tile.quiet ? 26 : 30, tile.quiet ? 500 : 700); ctx.textAlign = 'left'; ctx.textBaseline = 'top'; ctx.fillText(tile.label, tile.x, ty + 4); }
+      else if (tile.kind === 'row') this._drawRow(tile, ty, hov);
+      else if (tile.kind === 'pair') this._drawPair(tile, ty, hov);
       else this._drawTile(tile, ty, hov);
       ctx.restore();
     }
@@ -419,6 +510,9 @@ export class LibraryPanel {
     } else if (this.data && !this.tiles.length) {
       ctx.fillStyle = '#9aa3c7'; ctx.font = font(38);
       ctx.fillText(ellipsize(ctx, t(this.tab === 'karaoke' ? 'lib.emptyKaraoke' : this.tab === 'nas' ? 'lib.nasEmpty' : 'lib.empty'), W - 160), W / 2, H / 2 + 40);
+    } else if (this.tab === 'phone' && this.data?.phone?.phones && !this.data.items.length && !this.data.phone.code) {
+      ctx.fillStyle = '#9aa3c7'; ctx.font = font(36);
+      ctx.fillText(ellipsize(ctx, t('phone.empty'), W - 160), W / 2, H / 2 + 40);
     }
 
     // header
@@ -526,8 +620,8 @@ export class LibraryPanel {
     ctx.textBaseline = 'middle';
     const cy = r.y + r.h / 2 - (hov ? 3 : 0);
     if (r.kind === 'tab') { ctx.font = font(32, 650); ctx.fillText(t(`lib.${r.id}`), r.x + r.w / 2, cy); }
-    if (r.kind === 'back') { ctx.font = font(28, 600); ctx.fillText(t('lib.back'), r.x + r.w / 2, cy); }
-    if (r.kind === 'add' || r.kind === 'info') { ctx.font = font(28, 600); ctx.fillStyle = r.kind === 'add' ? '#ffb35c' : '#9aa3c7'; ctx.fillText(this.addLabel(), r.x + r.w / 2, cy); }
+    if (r.kind === 'back') { ctx.font = font(28, 600); ctx.fillText(r.label || t('lib.back'), r.x + r.w / 2, cy); }
+    if (r.kind === 'add' || r.kind === 'info') { ctx.font = font(28, 600); ctx.fillStyle = r.kind === 'add' ? '#ffb35c' : '#9aa3c7'; ctx.fillText(r.label || this.addLabel(), r.x + r.w / 2, cy); }
     if (r.kind === 'tab' && r.id === 'search') {
       // a small magnifier before "Find"
       ctx.font = font(32, 650);
@@ -566,10 +660,19 @@ export class LibraryPanel {
       ctx.fillStyle = '#e8ecff'; ctx.font = font(24, 600); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(d.count > 999 ? `${(d.count / 1000).toFixed(1)}k` : String(d.count), tile.x + 57, y + 33);
     }
+    if (d.pos && d.duration) { // how far you got
+      ctx.save(); roundRect(ctx, tile.x, y, tile.w, ch, 20); ctx.clip();
+      ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(tile.x, y + ch - 10, tile.w, 10);
+      ctx.fillStyle = '#ffb35c'; ctx.fillRect(tile.x, y + ch - 10, tile.w * Math.min(1, d.pos / d.duration), 10);
+      ctx.restore();
+    }
     if (d.duration && tile.kind === 'tile') {
-      ctx.fillStyle = 'rgba(8,11,28,0.72)'; roundRect(ctx, tile.x + tile.w - 100, y + ch - 48, 88, 36, 18); ctx.fill();
-      ctx.fillStyle = '#e8ecff'; ctx.font = font(22, 600); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(fmtTime(d.duration), tile.x + tile.w - 56, y + ch - 30);
+      ctx.font = font(22, 600);
+      const label = d.pos ? t('lib.left', { time: fmtTime(d.duration - d.pos) }) : fmtTime(d.duration);
+      const bw = Math.ceil(ctx.measureText(label).width) + 28;
+      ctx.fillStyle = 'rgba(8,11,28,0.72)'; roundRect(ctx, tile.x + tile.w - bw - 12, y + ch - (d.pos ? 58 : 48), bw, 36, 18); ctx.fill();
+      ctx.fillStyle = '#e8ecff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(label, tile.x + tile.w - 12 - bw / 2, y + ch - (d.pos ? 40 : 30));
     }
     if (hov) { roundRect(ctx, tile.x, y, tile.w, ch, 20); ctx.strokeStyle = '#ffb35c'; ctx.lineWidth = 5; ctx.stroke(); }
     ctx.textAlign = 'left';
@@ -578,6 +681,8 @@ export class LibraryPanel {
     ctx.font = font(28, 600);
     ctx.fillText(ellipsize(ctx, d.name || d.title, tile.w), tile.x, y + ch + 12);
     let sub = tile.kind === 'folder' ? t('lib.folder') : d.artist || (d.kind === 'video' ? (d.ext || '').toUpperCase() : '');
+    if (d.kind === 'phone-photo' || d.kind === 'phone-video') sub = t(d.kind === 'phone-video' ? 'phone.video' : 'phone.photo');
+    else if (d.kind === 'photo') sub = (d.ext || '').toUpperCase();
     if (d.kind === 'job') {
       // a song being prepared: dim cover + progress ring
       const pct = Math.round((d.progress || 0) * 100);
@@ -593,6 +698,37 @@ export class LibraryPanel {
     ctx.fillStyle = '#9aa3c7';
     ctx.font = font(23);
     ctx.fillText(ellipsize(ctx, sub, tile.w), tile.x, y + ch + 46);
+  }
+
+  /** Phone tab: how to pair a phone (the 6-letter code and the address to open), or what went wrong. */
+  _drawPair(tile, y, hov) {
+    const ctx = this.ctx;
+    const ph = tile.data;
+    roundRect(ctx, tile.x, y, tile.w, tile.h, 28);
+    ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fill();
+    ctx.strokeStyle = hov && tile.action ? '#ffb35c' : 'rgba(255,255,255,0.12)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    const x = tile.x + 48;
+    if (ph.error) {
+      ctx.fillStyle = '#ffb35c'; ctx.font = font(38, 700);
+      ctx.fillText(ellipsize(ctx, t(ph.error), tile.w - 96), x, y + 96);
+      ctx.fillStyle = '#9aa3c7'; ctx.font = font(30);
+      ctx.fillText(ellipsize(ctx, t(ph.error === 'phone.notReady' ? 'phone.notReadySub' : 'phone.tapRetry'), tile.w - 96), x, y + 156);
+      return;
+    }
+    ctx.fillStyle = '#e8ecff'; ctx.font = font(36, 700);
+    ctx.fillText(ellipsize(ctx, t(ph.phones ? 'phone.addTitle' : 'phone.pairTitle'), tile.w - 96), x, y + 56);
+    ctx.fillStyle = '#9aa3c7'; ctx.font = font(30);
+    ctx.fillText(ellipsize(ctx, t('phone.step1'), 980), x, y + 118);
+    ctx.fillStyle = '#5ce1e6'; ctx.font = font(36, 700);
+    ctx.fillText(ellipsize(ctx, (ph.page || '').replace(/^https?:\/\//, ''), 980), x, y + 166);
+    ctx.fillStyle = '#9aa3c7'; ctx.font = font(30);
+    ctx.fillText(ellipsize(ctx, t('phone.step2'), 980), x, y + 214);
+    // the code, big, on the right
+    const code = ph.code ? `${ph.code.slice(0, 3)} ${ph.code.slice(3)}` : '…';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffb35c'; ctx.font = font(96, 800);
+    ctx.fillText(code, tile.x + tile.w - 300, y + tile.h / 2);
   }
 
   _drawRow(tile, y, hov) {
@@ -617,7 +753,8 @@ export class LibraryPanel {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     const tx = tile.x + s + 30;
-    const tw = tile.w - s - 150;
+    const badges = (d.karaoke ? 1 : 0) + (favorites.has(d.id) ? 1 : 0); // mic / heart on the right
+    const tw = tile.w - s - 150 - 48 * badges;
     ctx.fillStyle = '#e8ecff';
     ctx.font = font(30, 600);
     ctx.fillText(ellipsize(ctx, d.title, tw), tx, y + 34);
@@ -633,6 +770,16 @@ export class LibraryPanel {
       ctx.fillStyle = '#ff4fa3'; ctx.strokeStyle = '#ff4fa3';
       ctx.beginPath(); ctx.arc(bx + 4, by - 5, 7, 0, 7); ctx.fill();
       ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(bx, by + 1); ctx.lineTo(bx - 8, by + 11); ctx.stroke();
+    }
+    if (favorites.has(d.id)) {
+      // in your Favourites: a small pink heart
+      const hx = tile.x + tile.w - (d.karaoke ? 166 : 118), hy = y + tile.h / 2 + 1, r = 7;
+      ctx.fillStyle = '#ff6b9a';
+      ctx.beginPath();
+      ctx.moveTo(hx, hy + r * 1.25);
+      ctx.bezierCurveTo(hx - r * 2.2, hy - r * 0.1, hx - r * 1.1, hy - r * 1.8, hx, hy - r * 0.55);
+      ctx.bezierCurveTo(hx + r * 1.1, hy - r * 1.8, hx + r * 2.2, hy - r * 0.1, hx, hy + r * 1.25);
+      ctx.fill();
     }
   }
 
@@ -662,6 +809,16 @@ export class LibraryPanel {
       this.find.pulse[k] = Math.max(0, this.find.pulse[k] - dt * 3.5);
       if (this.find.pulse[k] <= 0) delete this.find.pulse[k];
       this.dirty = true;
+    }
+    // Phone: look for new photos every few seconds while the tab is open (and renew an expiring code)
+    if (this.tab === 'phone' && this.isOpen && !this.loading && this.data?.phone && !this.data.phone.error) {
+      this.phoneT += dt;
+      if (this.phoneT > 6) {
+        this.phoneT = 0;
+        const ph = phone.state;
+        const renew = !ph.phones && (!ph.code || ph.codeExpires < Date.now() + 30_000);
+        (renew ? phone.newCode().then(() => 1) : phone.sync()).then((n) => { if ((n || phone.state.phones !== this.data?.phone?.phones || phone.state.code !== this.data?.phone?.code) && this.tab === 'phone') this.load(true); });
+      }
     }
     // songs being prepared: refresh the Karaoke tab every couple of seconds
     if (this.tab === 'karaoke' && !this.loading && this.data?.items.some((i) => i.kind === 'job' && i.state !== 'failed')) {

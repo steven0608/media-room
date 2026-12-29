@@ -73,20 +73,31 @@ export function drawPlaceholder(ctx, x, y, w, h, title, r = 18) {
   ctx.restore();
 }
 
-/** Image loader with a small cache; calls back when an image arrives so the panel can redraw. */
+/**
+ * Image loader with a small cache; calls back when an image arrives so the panel can redraw.
+ * Kept small for the headset (a 384 px tile is ~0.4 MB once decoded): the least recently used go
+ * first, and a picture that failed (Wi-Fi blip, hub busy) is tried again after a while.
+ */
 const images = new Map();
+const MAX_IMAGES = 240;
 export function getImage(url, onLoad) {
   if (!url) return null;
   let e = images.get(url);
-  if (!e) {
+  if (e) { images.delete(url); images.set(url, e); } // most recently used goes to the end
+  else {
     e = { img: new Image(), ok: false, waiters: new Set() };
     e.img.decoding = 'async';
     e.img.onload = () => { e.ok = true; for (const w of e.waiters) w(); e.waiters.clear(); };
-    e.img.onerror = () => { e.failed = true; e.waiters.clear(); };
-    if (link.active && url.startsWith('/')) link.objectUrl(url).then((u) => { if (u) e.img.src = u; else e.failed = true; });
+    const failed = () => { e.failed = true; e.waiters.clear(); setTimeout(() => { if (images.get(url) === e) images.delete(url); }, 30000); };
+    e.img.onerror = failed;
+    if (link.active && url.startsWith('/')) link.objectUrl(url).then((u) => { if (u) e.img.src = u; else failed(); });
     else e.img.src = demo.url(url);
     images.set(url, e);
-    if (images.size > 600) images.delete(images.keys().next().value);
+    while (images.size > MAX_IMAGES) {
+      const [k, old] = images.entries().next().value;
+      images.delete(k);
+      if (!old.ok) old.img.src = ''; // stop a download nobody is waiting for
+    }
   }
   if (e.ok) return e.img;
   if (onLoad && !e.failed) e.waiters.add(onLoad);
